@@ -1,0 +1,179 @@
+package com.example.model
+
+import androidx.compose.ui.graphics.Color
+import java.util.UUID
+
+enum class AppLang(val code: String) {
+    ID("id"),
+    EN("en"),
+}
+
+enum class MeetingStatus {
+    SCHEDULED,
+    ACTIVE,
+    ENDED,
+}
+
+enum class VirtualBgMode {
+    NONE,
+    BLUR,
+    IMAGE,
+}
+
+enum class VirtualBgPreset(
+    val id: String,
+    val labelId: String,
+    val labelEn: String,
+    val primaryColor: Color,
+    val secondaryColor: Color,
+    val accentColor: Color,
+) {
+    OFFICE_MINIMAL(
+        id = "office-minimal",
+        labelId = "Kantor Minimalis",
+        labelEn = "Minimal Office",
+        primaryColor = Color(0xFFE5E9F0),
+        secondaryColor = Color(0xFFCBD5E1),
+        accentColor = Color(0xFF93C5FD),
+    ),
+    STUDIO_BLUE(
+        id = "studio-blue",
+        labelId = "Studio Biru",
+        labelEn = "Blue Studio",
+        primaryColor = Color(0xFF1D4ED8),
+        secondaryColor = Color(0xFF0F172A),
+        accentColor = Color(0xFF10B981),
+    ),
+    WARM_LOUNGE(
+        id = "warm-lounge",
+        labelId = "Ruang Hangat",
+        labelEn = "Warm Lounge",
+        primaryColor = Color(0xFF292524),
+        secondaryColor = Color(0xFF0C0A09),
+        accentColor = Color(0xFFF59E0B),
+    ),
+}
+
+enum class NetworkQuality {
+    GOOD,
+    LOW,
+    VERY_LOW,
+}
+
+enum class LobbyModal {
+    NONE,
+    NEW,
+    JOIN,
+    SCHEDULE,
+    LOGIN,
+    RECORDINGS,
+}
+
+enum class SidePanelTab {
+    NONE,
+    PARTICIPANTS,
+    CHAT,
+    NOTES,
+    RECORDINGS,
+}
+
+enum class AnnotationTool {
+    PEN,
+    HIGHLIGHTER,
+    ARROW,
+    RECT,
+    ERASER,
+}
+
+enum class PresentationLayoutMode {
+    SIDE_BY_SIDE,
+    TOP_BOTTOM,
+}
+
+data class NormalizedPoint(
+    val x: Float,
+    val y: Float,
+)
+
+data class AnnotationStroke(
+    val id: String = UUID.randomUUID().toString(),
+    val senderId: String,
+    val senderName: String,
+    val tool: AnnotationTool,
+    val colorHex: Long,
+    val widthDp: Float,
+    val points: List<NormalizedPoint>,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+data class Participant(
+    val id: String,
+    val name: String,
+    val camOn: Boolean,
+    val micOn: Boolean,
+    val screenSharing: Boolean = false,
+    val handRaised: Boolean = false,
+    val networkQuality: NetworkQuality = NetworkQuality.GOOD,
+    val isLocal: Boolean = false,
+    val joinedAt: Long = System.currentTimeMillis(),
+)
+
+data class MeetingRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val ownerId: String = "",
+    val roomCode: String,
+    val title: String,
+    val status: MeetingStatus = MeetingStatus.SCHEDULED,
+    val participantCount: Int = 1,
+    val scheduledAt: Long? = null,
+    val scheduledEndAt: Long? = null,
+    val hasPassword: Boolean = false,
+    val passcode: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+data class MeetingNote(
+    val id: String = UUID.randomUUID().toString(),
+    val roomCode: String,
+    val authorId: String,
+    val authorName: String,
+    val content: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val senderId: String,
+    val senderName: String,
+    val text: String,
+    val timestamp: Long = System.currentTimeMillis(),
+)
+
+data class RecordedClip(
+    val id: String = UUID.randomUUID().toString(),
+    val roomCode: String,
+    val filename: String,
+    val durationSec: Int,
+    val createdAt: Long = System.currentTimeMillis(),
+    val expiresAt: Long = System.currentTimeMillis() + 24L * 60L * 60L * 1000L,
+    val sizeBytes: Long = 0L,
+    val autoStopped: Boolean = false,
+    val includeWatermark: Boolean = true,
+)
+
+data class SharedMediaItem(
+    val id: String = UUID.randomUUID().toString(),
+    val senderId: String,
+    val senderName: String,
+    val title: String,
+    val imageUri: String? = null,
+    val documentUri: String? = null,
+    val fileTypeLabel: String = "IMG",
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+data class LocalAccount(
+    val displayName: String,
+    val email: String,
+)

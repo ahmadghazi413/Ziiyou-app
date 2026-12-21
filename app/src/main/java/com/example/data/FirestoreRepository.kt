@@ -1,0 +1,443 @@
+package com.example.data
+
+import android.content.Context
+import android.util.Log
+import com.example.R
+import com.example.model.MeetingNote
+import com.example.model.MeetingRecord
+import com.example.model.MeetingStatus
+import com.example.util.await
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+enum class OperationType(val value: String) {
+    CREATE("create"),
+    UPDATE("update"),
+    DELETE("delete"),
+    LIST("list"),
+    GET("get"),
+    WRITE("write"),
+}
+
+fun handleFirestoreError(exception: Throwable, operationType: OperationType, path: String?): String {
+    val causes = generateSequence(exception) { it.cause }
+    val rootError = causes.firstOrNull { it is FirebaseFirestoreException }
+        ?: causes.firstOrNull { it !is CancellationException }
+        ?: exception
+
+    val currentUser = Firebase.auth.currentUser
+    val providerInfoList = currentUser?.providerData?.map { provider ->
+        JSONObject().apply {
+            put("providerId", provider.providerId)
+            put("email", provider.email)
+        }
+    } ?: emptyList()
+
+    val authInfoJson = JSONObject().apply {
+        put("userId", currentUser?.uid)
+        put("email", currentUser?.email)
+        put("emailVerified", currentUser?.isEmailVerified)
+        put("tenantId", currentUser?.tenantId)
+        put("providerInfo", JSONArray(providerInfoList))
+    }
+
+    val errorInfoJson = JSONObject().apply {
+        put("error", rootError.message ?: rootError.toString())
+        put("operationType", operationType.value)
+        put("path", path)
+        put("authInfo", authInfoJson)
+    }
+
+    val jsonString = errorInfoJson.toString()
+    Log.e("FirestoreError", "Firestore Error: $jsonString")
+    return jsonString
+}
+
+/**
+ * Repository wrapping the named AI Studio Firestore database (`R.string.firestore_database_id`)
+ * with 1:1 schema and ownership parity against `/firestore.rules`.
+ */
+class FirestoreRepository(private val db: FirebaseFirestore) {
+
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id),
+        ),
+    )
+
+    private val auth = Firebase.auth
+
+    private fun requireVerifiedUserId(): String {
+        val user = auth.currentUser
+            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+        check(user.isEmailVerified) {
+            "Google account email must be verified to sync with Firestore."
+        }
+        return user.uid
+    }
+
+    suspend fun ensureUserProfile(user: FirebaseUser, displayNameOverride: String? = null): Result<Unit> {
+        val uid = user.uid
+        val path = "users/$uid"
+        return try {
+            check(user.isEmailVerified) { "Email must be verified" }
+            val docRef = db.collection("users").document(uid)
+            val snapshot = docRef.get().await()
+            val resolvedName = (displayNameOverride?.takeIf { it.isNotBlank() }
+                ?: user.displayName?.takeIf { it.isNotBlank() }
+                ?: user.email?.substringBefore('@')
+                ?: "Pengguna").trim().take(60)
+            val photoUrl = user.photoUrl?.toString()?.take(500)
+
+            if (!snapshot.exists()) {
+                val payload = buildMap<String, Any> {
+                    put("uid", uid)
+                    put("displayName", resolvedName)
+                    if (!photoUrl.isNullOrBlank()) put("photoUrl", photoUrl)
+                    put("createdAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                docRef.set(payload).await()
+            } else {
+                val updates = buildMap<String, Any> {
+                    put("displayName", resolvedName)
+                    if (!photoUrl.isNullOrBlank()) put("photoUrl", photoUrl)
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                docRef.update(updates).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateProfileDisplayName(displayName: String): Result<Unit> {
+        var path = "users/unauthenticated"
+        return try {
+            val uid = requireVerifiedUserId()
+            val clean = displayName.trim().take(60)
+            if (clean.isEmpty()) return Result.success(Unit)
+            path = "users/$uid"
+            val docRef = db.collection("users").document(uid)
+            val snapshot = docRef.get().await()
+            if (snapshot.exists()) {
+                docRef.update(
+                    mapOf(
+                        "displayName" to clean,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                ).await()
+            } else {
+                val user = auth.currentUser ?: return Result.failure(IllegalStateException("No user"))
+                return ensureUserProfile(user, clean)
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeMyMeetings(expectedUid: String): Flow<List<MeetingRecord>> = flow {
+        val user = auth.currentUser
+        if (user == null || user.uid != expectedUid || !user.isEmailVerified) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "meetings"
+        emitAll(
+            db.collection(path)
+                .whereEqualTo("ownerId", expectedUid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.documents
+                        .mapNotNull { doc -> docToMeetingRecord(doc) }
+                        .sortedByDescending { it.updatedAt }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                },
+        )
+    }
+
+    suspend fun upsertMeeting(record: MeetingRecord): Result<Unit> {
+        var path = "meetings/${record.id}"
+        return try {
+            val uid = requireVerifiedUserId()
+            val safeId = sanitizeFirestoreId(record.id)
+            path = "meetings/$safeId"
+            val docRef = db.collection("meetings").document(safeId)
+            val snapshot = docRef.get().await()
+
+            val cleanRoomCode = sanitizeRoomCodeForRules(record.roomCode)
+            val cleanTitle = record.title.trim().ifEmpty { "Rapat $cleanRoomCode" }.take(80)
+            val cleanPasscode = record.passcode.trim().take(64)
+            val targetStatus = record.status.toFirestoreValue()
+            val safeCount = record.participantCount.coerceIn(1, 100)
+
+            if (!snapshot.exists()) {
+                val createStatus = if (targetStatus == "ended") "active" else targetStatus
+                val payload = buildMap<String, Any> {
+                    put("ownerId", uid)
+                    put("roomCode", cleanRoomCode)
+                    put("title", cleanTitle)
+                    put("status", createStatus)
+                    put("participantCount", safeCount)
+                    record.scheduledAt?.takeIf { it >= 0L }?.let { put("scheduledAt", it) }
+                    record.scheduledEndAt?.takeIf { it >= 0L }?.let { put("scheduledEndAt", it) }
+                    put("hasPassword", record.hasPassword || cleanPasscode.isNotEmpty())
+                    if (cleanPasscode.isNotEmpty()) put("passcode", cleanPasscode)
+                    put("createdAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                docRef.set(payload).await()
+            } else {
+                val existingOwner = snapshot.getString("ownerId")
+                val existingStatus = snapshot.getString("status") ?: "scheduled"
+                // firestore.rules disallows updates from non-owners or once status == 'ended'
+                if (existingOwner != uid || existingStatus == "ended") {
+                    return Result.success(Unit)
+                }
+                val updates = when {
+                    existingStatus == "scheduled" && targetStatus == "active" -> buildMap<String, Any> {
+                        put("status", "active")
+                        put("participantCount", safeCount)
+                        put("hasPassword", record.hasPassword || cleanPasscode.isNotEmpty())
+                        if (cleanPasscode.isNotEmpty()) put("passcode", cleanPasscode)
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
+                    targetStatus == "ended" -> mapOf(
+                        "status" to "ended",
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                    else -> buildMap<String, Any> {
+                        put("title", cleanTitle)
+                        put("participantCount", safeCount)
+                        record.scheduledAt?.takeIf { it >= 0L }?.let { put("scheduledAt", it) }
+                        record.scheduledEndAt?.takeIf { it >= 0L }?.let { put("scheduledEndAt", it) }
+                        put("hasPassword", record.hasPassword || cleanPasscode.isNotEmpty())
+                        if (cleanPasscode.isNotEmpty()) put("passcode", cleanPasscode)
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
+                }
+                docRef.update(updates).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun endMeeting(meetingId: String): Result<Unit> {
+        val safeId = sanitizeFirestoreId(meetingId)
+        val path = "meetings/$safeId"
+        return try {
+            val uid = requireVerifiedUserId()
+            val docRef = db.collection("meetings").document(safeId)
+            val snapshot = docRef.get().await()
+            if (!snapshot.exists()) return Result.success(Unit)
+            if (snapshot.getString("ownerId") != uid || snapshot.getString("status") == "ended") {
+                return Result.success(Unit)
+            }
+            docRef.update(
+                mapOf(
+                    "status" to "ended",
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteMeeting(meetingId: String): Result<Unit> {
+        val safeId = sanitizeFirestoreId(meetingId)
+        val path = "meetings/$safeId"
+        return try {
+            requireVerifiedUserId()
+            db.collection("meetings").document(safeId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeNotesForMeeting(meetingId: String, roomCode: String, expectedUid: String): Flow<List<MeetingNote>> = flow {
+        val user = auth.currentUser
+        if (user == null || user.uid != expectedUid || !user.isEmailVerified) {
+            emit(emptyList())
+            return@flow
+        }
+        val safeMeetingId = sanitizeFirestoreId(meetingId)
+        val path = "meetings/$safeMeetingId/notes"
+        emitAll(
+            db.collection("meetings").document(safeMeetingId).collection("notes")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.documents.mapNotNull { doc ->
+                        val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return@mapNotNull null
+                        val content = data["content"] as? String ?: return@mapNotNull null
+                        val authorId = data["authorId"] as? String ?: ""
+                        val authorName = data["authorName"] as? String ?: "Peserta"
+                        val createdMs = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+                        MeetingNote(
+                            id = doc.id,
+                            roomCode = roomCode,
+                            authorId = authorId,
+                            authorName = authorName,
+                            content = content,
+                            createdAt = createdMs,
+                        )
+                    }.sortedBy { it.createdAt }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                },
+        )
+    }
+
+    suspend fun addNote(meetingId: String, note: MeetingNote): Result<Unit> {
+        val safeMeetingId = sanitizeFirestoreId(meetingId)
+        val safeNoteId = sanitizeFirestoreId(note.id)
+        val path = "meetings/$safeMeetingId/notes/$safeNoteId"
+        return try {
+            val uid = requireVerifiedUserId()
+            val cleanAuthorName = note.authorName.trim().ifEmpty { "Peserta" }.take(60)
+            val cleanContent = note.content.trim().take(1000)
+            if (cleanContent.isEmpty()) return Result.success(Unit)
+
+            val payload = mapOf(
+                "authorId" to uid,
+                "authorName" to cleanAuthorName,
+                "content" to cleanContent,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            db.collection("meetings").document(safeMeetingId)
+                .collection("notes").document(safeNoteId)
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteNote(meetingId: String, noteId: String): Result<Unit> {
+        val safeMeetingId = sanitizeFirestoreId(meetingId)
+        val safeNoteId = sanitizeFirestoreId(noteId)
+        val path = "meetings/$safeMeetingId/notes/$safeNoteId"
+        return try {
+            requireVerifiedUserId()
+            db.collection("meetings").document(safeMeetingId)
+                .collection("notes").document(safeNoteId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    private fun docToMeetingRecord(doc: DocumentSnapshot): MeetingRecord? {
+        val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
+        val roomCode = data["roomCode"] as? String ?: return null
+        val title = data["title"] as? String ?: roomCode
+        val statusRaw = (data["status"] as? String ?: "scheduled").uppercase(Locale.ROOT)
+        val status = enumValues<MeetingStatus>().firstOrNull { it.name == statusRaw } ?: MeetingStatus.SCHEDULED
+        val participantCount = (data["participantCount"] as? Number)?.toInt()?.coerceIn(1, 100) ?: 1
+        val scheduledAt = (data["scheduledAt"] as? Number)?.toLong()
+        val scheduledEndAt = (data["scheduledEndAt"] as? Number)?.toLong()
+        val hasPassword = data["hasPassword"] as? Boolean ?: false
+        val passcode = data["passcode"] as? String ?: ""
+        val createdAt = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+        val updatedAt = (data["updatedAt"] as? Timestamp)?.toDate()?.time ?: createdAt
+        return MeetingRecord(
+            id = doc.id,
+            ownerId = data["ownerId"] as? String ?: "",
+            roomCode = roomCode,
+            title = title,
+            status = status,
+            participantCount = participantCount,
+            scheduledAt = scheduledAt,
+            scheduledEndAt = scheduledEndAt,
+            hasPassword = hasPassword,
+            passcode = passcode,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+        )
+    }
+
+    private fun MeetingStatus.toFirestoreValue(): String = when (this) {
+        MeetingStatus.SCHEDULED -> "scheduled"
+        MeetingStatus.ACTIVE -> "active"
+        MeetingStatus.ENDED -> "ended"
+    }
+
+    private fun sanitizeFirestoreId(raw: String): String {
+        val clean = raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "-").take(128)
+        return clean.ifEmpty { "doc-${System.currentTimeMillis()}" }
+    }
+
+    private fun sanitizeRoomCodeForRules(raw: String): String {
+        val clean = raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9\\-_]"), "-")
+            .trim('-')
+            .take(48)
+        return if (clean.length >= 3) clean else "ziiyou-$clean".padEnd(10, '0').take(48)
+    }
+}

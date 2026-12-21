@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Zii You!</string>
+    <string name="cd_ziiyou_logo">Zii You! Logo</string>
+    <string name="cd_powered_by_padat">Powered by Padat Ilmu</string>
+    <string name="cd_powered_by_studio">Powered by google studio</string>
+    <string name="cd_close">Tutup</string>
+    <string name="cd_back">Kembali</string>
+    <string name="cd_toggle_theme">Ganti tema siang atau malam</string>
+    <string name="cd_toggle_lang">Ganti bahasa Indonesia atau Inggris</string>
+    <string name="cd_mic_toggle">Aktifkan atau bisukan mikrofon</string>
+    <string name="cd_cam_toggle">Aktifkan atau matikan kamera</string>
+    <string name="cd_switch_camera">Ganti kamera depan atau belakang</string>
+    <string name="cd_raise_hand">Angkat atau turunkan tangan</string>
+    <string name="cd_share_screen">Bagikan layar, foto, atau dokumen</string>
+    <string name="cd_virtual_bg">Efek latar belakang video</string>
+    <string name="cd_record">Mulai atau hentikan rekaman</string>
+    <string name="cd_leave_room">Keluar dari ruang rapat</string>
+</resources>

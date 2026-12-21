@@ -1,0 +1,6 @@
+{
+  "name": "Zii You!",
+  "description": "Aplikasi telekonferensi video sederhana dengan kamera, mikrofon, berbagi layar atau dokumen, catatan rapat, anotasi langsung, dan rekaman.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

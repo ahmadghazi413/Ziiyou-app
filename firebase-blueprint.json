@@ -1,0 +1,393 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil pengguna yang masuk menggunakan akun Google untuk menyimpan daftar dan jadwal ruang rapat.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pengguna Firebase Auth."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Nama tampilan pengguna di ruang rapat."
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL foto profil opsional dari Google Auth."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan profil (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan profil (server timestamp)."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "MeetingRecord": {
+      "title": "MeetingRecord",
+      "description": "Catatan dan jadwal ruang rapat tersimpan milik pengguna.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pemilik catatan rapat."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9\\-_]+$",
+          "description": "Nama/kode unik ruang rapat tanpa spasi."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Judul ruang rapat."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "active", "ended"],
+          "description": "Status sesi atau jadwal rapat."
+        },
+        "participantCount": {
+          "type": "integer",
+          "description": "Jumlah peserta yang tercatat pada sesi."
+        },
+        "scheduledAt": {
+          "type": "integer",
+          "description": "Waktu jadwal mulai rapat dalam epoch milidetik (opsional)."
+        },
+        "scheduledEndAt": {
+          "type": "integer",
+          "description": "Perkiraan waktu selesai rapat dalam epoch milidetik sebagai pengingat (bukan batas maksimal keras, opsional)."
+        },
+        "hasPassword": {
+          "type": "boolean",
+          "description": "Menandakan apakah ruang rapat dilindungi password."
+        },
+        "passcode": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Password ruang rapat opsional milik pemilik untuk kemudahan menyalin undangan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan rapat (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan rapat (server timestamp)."
+        }
+      },
+      "required": ["ownerId", "roomCode", "title", "status", "participantCount", "createdAt", "updatedAt"]
+    },
+    "MeetingNote": {
+      "title": "MeetingNote",
+      "description": "Catatan atau ringkasan singkat yang disimpan dalam rapat.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pembuat catatan."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Nama pembuat catatan."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Isi catatan rapat."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan catatan (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan catatan (server timestamp)."
+        }
+      },
+      "required": ["authorId", "authorName", "content", "createdAt", "updatedAt"]
+    },
+    "DomainTransitionConfig": {
+      "title": "DomainTransitionConfig",
+      "description": "Pengaturan masa transisi perpindahan domain dari RapatOnline ke Zii You!",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif atau nonaktif masa transisi domain."
+        },
+        "oldBrandName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Nama brand lama sebelum pindah."
+        },
+        "newBrandName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Nama brand baru tujuan."
+        },
+        "newDomain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9.\\-]+$",
+          "description": "Nama domain baru tanpa protokol (misal ziiyou.com)."
+        },
+        "startedAt": {
+          "type": "integer",
+          "description": "Epoch milidetik dimulainya masa transisi."
+        },
+        "durationDays": {
+          "type": "integer",
+          "description": "Durasi transisi dalam hari (misal 30 hari)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["enabled", "oldBrandName", "newBrandName", "newDomain", "startedAt", "durationDays", "updatedAt"]
+    },
+    "SiteAnnouncementConfig": {
+      "title": "SiteAnnouncementConfig",
+      "description": "Pengaturan pemberitahuan / pengumuman website (popup dengan tombol silang X atau full screen sebelum masuk website) untuk RapatOnline dan Zii You!.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif atau nonaktif pengumuman website."
+        },
+        "showTransitionLogo": {
+          "type": "boolean",
+          "description": "Menampilkan logo geser transisi RapatOnline dan Zii You! beserta label sementara masih transisi."
+        },
+        "transitionBadgeText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Label singkat status transisi pada kotak logo."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Judul besar pengumuman website."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000,
+          "description": "Isi teks pengumuman website."
+        },
+        "displayMode": {
+          "type": "string",
+          "enum": ["popup", "fullscreen"],
+          "description": "Mode tampilan pengumuman: popup (dengan tombol X) atau fullscreen sebelum masuk website."
+        },
+        "targetSite": {
+          "type": "string",
+          "enum": ["both", "rapatonline", "ziiyou"],
+          "description": "Target website yang menampilkan pengumuman."
+        },
+        "buttonUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Link opsional pada tombol pengumuman."
+        },
+        "buttonText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Teks pesan kustom di tombol pengumuman."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan pengumuman (server timestamp)."
+        }
+      },
+      "required": ["enabled", "showTransitionLogo", "transitionBadgeText", "title", "message", "displayMode", "targetSite", "buttonUrl", "buttonText", "updatedAt"]
+    },
+    "TurnServerConfig": {
+      "title": "TurnServerConfig",
+      "description": "Pengaturan TURN Server WebRTC permanen yang dikelola Admin untuk koneksi video antar jaringan.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Daftar URL TURN server (dipisah koma jika multi-port)."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "Username autentikasi TURN server."
+        },
+        "credential": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "Password/credential autentikasi TURN server."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["url", "username", "credential", "updatedAt"]
+    },
+    "SfuServerConfig": {
+      "title": "SfuServerConfig",
+      "description": "Pengaturan LiveKit SFU privat khusus Admin untuk penskalaan rapat besar.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif atau nonaktif mode SFU LiveKit."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "URL WebSocket LiveKit Server (misal wss://nama-project.livekit.cloud)."
+        },
+        "apiKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "LiveKit API Key."
+        },
+        "apiSecret": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 256,
+          "description": "LiveKit API Secret (khusus Admin, tidak pernah dikirim ke peserta umum)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["enabled", "url", "apiKey", "apiSecret", "updatedAt"]
+    },
+    "AppDownloadsConfig": {
+      "title": "AppDownloadsConfig",
+      "description": "Pengaturan link unduhan aplikasi desktop Windows (.exe) dan Android (.apk) Zii You!.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif menu download di headbar utama."
+        },
+        "windowsUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL tautan unduhan file instalasi Windows (.exe)."
+        },
+        "windowsVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Label versi rilis Windows (misal v1.0.0 atau Terbaru)."
+        },
+        "windowsFileSize": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Perkiraan ukuran file Windows (misal ~65 MB)."
+        },
+        "androidUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL tautan unduhan file APK Android."
+        },
+        "androidVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Label versi rilis Android (misal v1.0.0 atau Terbaru)."
+        },
+        "androidFileSize": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Perkiraan ukuran file Android (misal ~25 MB)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["enabled", "windowsUrl", "windowsVersion", "windowsFileSize", "androidUrl", "androidVersion", "androidFileSize", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil privat pengguna yang terautentikasi."
+    },
+    "/meetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/MeetingRecord" },
+      "description": "Jadwal, riwayat, dan ruang rapat tersimpan milik pengguna."
+    },
+    "/meetings/{meetingId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/MeetingNote" },
+      "description": "Catatan rapat yang terikat pada dokumen meetings induk."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/DomainTransitionConfig" },
+      "description": "Konfigurasi publik non-PII aplikasi (transisi domain, pengumuman website, dan tautan unduhan Windows/Android) yang hanya dapat diubah oleh Admin."
+    },
+    "/turnSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/TurnServerConfig" },
+      "description": "Pengaturan server relay TURN WebRTC yang hanya dapat diubah oleh Admin dan dibaca oleh klien ruang rapat."
+    },
+    "/sfuSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/SfuServerConfig" },
+      "description": "Pengaturan rahasia LiveKit SFU yang hanya dapat dibaca dan diubah oleh Admin."
+    }
+  }
+}
