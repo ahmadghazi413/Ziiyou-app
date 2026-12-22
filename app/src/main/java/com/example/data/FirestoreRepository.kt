@@ -459,6 +459,37 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    suspend fun getTurnSettings(): com.example.model.TurnServerConfig? {
+        val path = "turnSettings/default"
+        return try {
+            val doc = db.collection("turnSettings").document("default").get().await()
+            if (!doc.exists()) return null
+            val rawUrl = doc.getString("url")?.trim().orEmpty()
+            if (rawUrl.isBlank()) return null
+            val urls = rawUrl
+                .split(',', ';', '\n', ' ')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            if (urls.isEmpty()) return null
+            val username = doc.getString("username")?.trim().orEmpty()
+            val credential = doc.getString("credential")?.trim().orEmpty()
+            val updatedAt = (doc.getTimestamp("updatedAt")?.toDate()?.time)
+                ?: System.currentTimeMillis()
+            com.example.model.TurnServerConfig(
+                urls = urls,
+                username = username,
+                credential = credential,
+                updatedAt = updatedAt,
+                source = "Firestore",
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            null
+        }
+    }
+
     private fun docToMeetingRecord(doc: DocumentSnapshot): MeetingRecord? {
         val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
         val roomCode = data["roomCode"] as? String ?: return null

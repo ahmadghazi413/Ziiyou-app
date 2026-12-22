@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
@@ -94,7 +95,6 @@ import coil.compose.AsyncImage
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.DEFAULT_SERVER_URL
-import com.example.data.FALLBACK_CLOUD_RUN_SERVER_URL
 import com.example.model.AppLang
 import com.example.model.LobbyModal
 import com.example.model.MeetingRecord
@@ -158,7 +158,7 @@ fun LobbyModalHost(
     onShareRecording: (RecordedClip) -> Unit,
     onOpenRecording: (RecordedClip) -> Unit,
     onToggleRecordingWatermark: (String) -> Unit,
-    onServerUrlChange: (String) -> Unit,
+    onRefreshLiveKitTurn: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
@@ -279,7 +279,7 @@ fun LobbyModalHost(
                         LobbyModal.LOGIN -> AccountModalContent(
                             state = state,
                             onNameChange = onNameChange,
-                            onServerUrlChange = onServerUrlChange,
+                            onRefreshLiveKitTurn = onRefreshLiveKitTurn,
                             onCheckUpdate = onCheckUpdate,
                             onOpenUpdateUrl = onOpenUpdateUrl,
                             onSignInWithGoogle = onSignInWithGoogle,
@@ -1169,7 +1169,7 @@ private fun ScheduleMeetingContent(
 private fun AccountModalContent(
     state: ZiiYouUiState,
     onNameChange: (String) -> Unit,
-    onServerUrlChange: (String) -> Unit,
+    onRefreshLiveKitTurn: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
@@ -1181,7 +1181,6 @@ private fun AccountModalContent(
     val context = LocalContext.current
     val user = state.currentUser
     val sha1 = remember(context) { getAppSigningSha1(context) }
-    var serverDraft by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1373,7 +1372,7 @@ private fun AccountModalContent(
         }
     }
 
-    // Server Rapat Sync Card (so Android joins the exact same server as Web)
+    // Locked Meeting Server Card (auto-synced to https://ziiyou.web.id)
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1386,82 +1385,228 @@ private fun AccountModalContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Outlined.Dns, contentDescription = null, tint = ZiiTealDark, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = tr(lang, "Server Rapat", "Meeting Server"),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = ZiiEmerald.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, ZiiEmerald.copy(alpha = 0.4f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Lock,
+                            contentDescription = tr(lang, "Terkunci", "Locked"),
+                            tint = ZiiEmerald,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = tr(lang, "Terkunci", "Locked"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ZiiEmerald,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.testTag("locked_server_url_card"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = DEFAULT_SERVER_URL,
+                        fontFamily = JetBrainsMonoFamily,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZiiTealDark,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.Check,
+                        contentDescription = null,
+                        tint = ZiiEmerald,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Text(
+                text = tr(
+                    lang,
+                    "Otomatis tersinkron ke web ziiyou.web.id dan dikunci agar tidak dapat diubah sembarangan.",
+                    "Automatically synced to web ziiyou.web.id and locked against unauthorized changes.",
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    // Mobile Device Settings: Background LiveKit & TURN Sync + Manual Refresh
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        val sync = state.liveKitTurnSync
+        val timeText = remember(sync.lastSyncedAt) {
+            if (sync.lastSyncedAt <= 0L) ""
+            else SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(sync.lastSyncedAt))
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Outlined.Dns, contentDescription = null, tint = ZiiTealDark, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = tr(lang, "Server Rapat (Sinkron Web)", "Meeting Server (Web Sync)"),
+                        text = tr(lang, "Pengaturan Perangkat Mobile", "Mobile Device Settings"),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
                         text = tr(
                             lang,
-                            "Samakan URL server ini dengan alamat web agar masuk ke server yang sama.",
-                            "Match this URL with the web app URL so both join the same server.",
+                            "Sinkronisasi LiveKit SFU & TURN di latar belakang dengan ziiyou.web.id.",
+                            "Background LiveKit SFU & TURN sync aligned with ziiyou.web.id.",
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Surface(
-                    onClick = {
-                        serverDraft = DEFAULT_SERVER_URL
-                        onServerUrlChange(DEFAULT_SERVER_URL)
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (state.serverUrl == DEFAULT_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, if (state.serverUrl == DEFAULT_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.outline),
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "LiveKit SFU",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (sync.liveKitReady) tr(lang, "Siap", "Ready") else tr(lang, "Otomatis", "Auto"),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (sync.liveKitReady) ZiiEmerald else ZiiAmber,
+                        )
+                    }
                     Text(
-                        text = "ziiyou.com",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (state.serverUrl == DEFAULT_SERVER_URL) Color.White else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        text = sync.liveKitStatus.ifBlank { tr(lang, "Menunggu sinkronisasi...", "Pending sync...") },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                }
-                Surface(
-                    onClick = {
-                        serverDraft = FALLBACK_CLOUD_RUN_SERVER_URL
-                        onServerUrlChange(FALLBACK_CLOUD_RUN_SERVER_URL)
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.outline),
-                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "TURN / ICE",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (sync.turnReady) tr(lang, "Aktif", "Active") else "STUN",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (sync.turnReady) ZiiEmerald else ZiiTealDark,
+                        )
+                    }
                     Text(
-                        text = "Cloud Run",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) Color.White else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        text = buildString {
+                            append(sync.turnStatus.ifBlank { "STUN/TURN" })
+                            if (sync.turnUrl.isNotBlank()) {
+                                append(" · ")
+                                append(sync.turnUrl)
+                            }
+                        },
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (timeText.isNotBlank()) {
+                        Text(
+                            text = tr(lang, "Terakhir disegarkan: $timeText", "Last refreshed: $timeText"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
-            OutlinedTextField(
-                value = serverDraft,
-                onValueChange = { serverDraft = it },
-                label = { Text(tr(lang, "URL Server Web", "Web Server URL")) },
-                singleLine = true,
-                shape = RoundedCornerShape(10.dp),
-                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiTealDark),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("server_url_input"),
-            )
-            OutlinedButton(
-                onClick = { onServerUrlChange(serverDraft) },
+
+            Button(
+                onClick = onRefreshLiveKitTurn,
+                enabled = !sync.isRefreshing,
+                colors = ButtonDefaults.buttonColors(containerColor = ZiiTealDark),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("save_server_url_button"),
+                    .testTag("refresh_livekit_turn_button"),
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(tr(lang, "Terapkan URL Server", "Apply Server URL"))
+                if (sync.isRefreshing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(tr(lang, "Menyegarkan LiveKit & TURN...", "Refreshing LiveKit & TURN..."))
+                } else {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(tr(lang, "Refresh LiveKit & TURN", "Refresh LiveKit & TURN"))
+                }
             }
         }
     }

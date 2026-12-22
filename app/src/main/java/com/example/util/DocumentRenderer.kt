@@ -516,4 +516,128 @@ object DocumentRenderer {
             android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
         }.getOrNull()
     }
+
+    suspend fun encodeImageUriToDataUrl(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 1280,
+        quality: Int = 78,
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+            val bmp = decodeScaledBitmap(bytes, maxDimension) ?: return@runCatching null
+            val out = java.io.ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
+        }.getOrNull()
+    }
+
+    suspend fun encodeSlidesToJpegDataUrls(
+        slides: List<RenderedSlide>,
+        maxPages: Int = 25,
+        quality: Int = 76,
+    ): Pair<Float, List<String>> = withContext(Dispatchers.IO) {
+        var aspectRatio = 16f / 9f
+        val pages = slides.take(maxPages).mapNotNull { slide ->
+            val bmp = slide.bitmap ?: renderTextSlideBitmap(slide)
+            if (bmp.width > 0 && bmp.height > 0) {
+                aspectRatio = bmp.width.toFloat() / bmp.height.toFloat()
+            }
+            val scaled = scaleBitmapIfNeeded(bmp, 1200)
+            val out = java.io.ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
+        }
+        aspectRatio to pages
+    }
+
+    private fun scaleBitmapIfNeeded(src: Bitmap, maxWidth: Int): Bitmap {
+        if (src.width <= maxWidth || src.width <= 0 || src.height <= 0) return src
+        val ratio = maxWidth.toFloat() / src.width.toFloat()
+        val targetH = (src.height * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, maxWidth, targetH, true)
+    }
+
+    private fun renderTextSlideBitmap(slide: RenderedSlide): Bitmap {
+        val w = 1280
+        val h = 720
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(if (slide.isWarning) Color.parseColor("#1E1B2E") else Color.parseColor("#F8FAFC"))
+
+        val accentPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (slide.isWarning) Color.parseColor("#F59E0B") else Color.parseColor("#6D5CE7")
+        }
+        canvas.drawRect(0f, 0f, w.toFloat(), 10f, accentPaint)
+
+        val titlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (slide.isWarning) Color.WHITE else Color.parseColor("#0F172A")
+            textSize = 40f
+            isFakeBoldText = true
+        }
+        val bodyPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (slide.isWarning) Color.parseColor("#E2E8F0") else Color.parseColor("#1E293B")
+            textSize = 27f
+        }
+        val footerPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (slide.isWarning) Color.parseColor("#94A3B8") else Color.parseColor("#64748B")
+            textSize = 20f
+        }
+
+        val left = 64f
+        val maxTextWidth = w - 128f
+        var y = 92f
+
+        for (line in wrapText(slide.title.ifBlank { "Slide ${slide.pageNumber}" }, titlePaint, maxTextWidth).take(2)) {
+            canvas.drawText(line, left, y, titlePaint)
+            y += 52f
+        }
+        val dividerPaint = android.graphics.Paint().apply {
+            color = if (slide.isWarning) Color.parseColor("#475569") else Color.parseColor("#CBD5E1")
+            strokeWidth = 2f
+        }
+        y += 8f
+        canvas.drawLine(left, y, w - 64f, y, dividerPaint)
+        y += 46f
+
+        outer@ for (raw in slide.bodyLines) {
+            val wrapped = wrapText("• $raw", bodyPaint, maxTextWidth)
+            for (line in wrapped) {
+                if (y > h - 72f) break@outer
+                canvas.drawText(line, left, y, bodyPaint)
+                y += 38f
+            }
+            y += 8f
+        }
+
+        canvas.drawText("Zii You! · Slide ${slide.pageNumber}", left, h - 28f, footerPaint)
+        return bmp
+    }
+
+    private fun wrapText(text: String, paint: android.graphics.Paint, maxWidth: Float): List<String> {
+        val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+        val lines = mutableListOf<String>()
+        var current = StringBuilder()
+        for (word in words) {
+            val candidate = if (current.isEmpty()) word else "$current $word"
+            if (paint.measureText(candidate) <= maxWidth) {
+                current = StringBuilder(candidate)
+            } else {
+                if (current.isNotEmpty()) lines.add(current.toString())
+                current = StringBuilder(word)
+            }
+        }
+        if (current.isNotEmpty()) lines.add(current.toString())
+        return lines
+    }
+
+    fun decodeDataUrlToBitmap(dataUrl: String): Bitmap? = runCatching {
+        val base64Part = dataUrl.substringAfter("base64,", "")
+        if (base64Part.isBlank()) return@runCatching null
+        val bytes = android.util.Base64.decode(base64Part, android.util.Base64.DEFAULT)
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }.getOrNull()
 }

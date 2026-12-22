@@ -29,7 +29,7 @@ data class PersistedAppPrefs(
     val recordings: List<RecordedClip> = emptyList(),
 )
 
-const val DEFAULT_SERVER_URL = "https://ziiyou.com"
+const val DEFAULT_SERVER_URL = "https://ziiyou.web.id"
 const val FALLBACK_CLOUD_RUN_SERVER_URL = "https://ais-pre-b74xf3anuirx7ijuo6hmbk-125735184603.asia-southeast1.run.app"
 
 class LocalStorage(private val context: Context) {
@@ -51,7 +51,7 @@ class LocalStorage(private val context: Context) {
             darkTheme = prefs[Keys.DARK_THEME] ?: false,
             lang = if (prefs[Keys.LANG] == "en") AppLang.EN else AppLang.ID,
             displayName = prefs[Keys.DISPLAY_NAME] ?: "",
-            serverUrl = prefs[Keys.SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL,
+            serverUrl = DEFAULT_SERVER_URL,
             mirrorSelfView = prefs[Keys.MIRROR_SELF] ?: true,
             bgMirror = prefs[Keys.BG_MIRROR] ?: false,
             savedMeetings = decodeMeetings(prefs[Keys.MEETINGS_JSON]),
@@ -72,8 +72,8 @@ class LocalStorage(private val context: Context) {
         context.ziiYouDataStore.edit { it[Keys.DISPLAY_NAME] = name.take(40) }
     }
 
-    suspend fun setServerUrl(url: String) {
-        context.ziiYouDataStore.edit { it[Keys.SERVER_URL] = url.trim().take(200) }
+    suspend fun setServerUrl(@Suppress("UNUSED_PARAMETER") url: String) {
+        context.ziiYouDataStore.edit { it[Keys.SERVER_URL] = DEFAULT_SERVER_URL }
     }
 
     suspend fun setMirrorSelfView(mirror: Boolean) {

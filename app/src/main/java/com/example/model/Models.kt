@@ -99,6 +99,7 @@ data class AnnotationStroke(
     val id: String = UUID.randomUUID().toString(),
     val senderId: String,
     val senderName: String,
+    val scopeKey: String = "shared",
     val tool: AnnotationTool,
     val colorHex: Long,
     val widthDp: Float,
@@ -147,6 +148,7 @@ data class ChatMessage(
     val senderId: String,
     val senderName: String,
     val text: String,
+    val hasTts: Boolean = false,
     val timestamp: Long = System.currentTimeMillis(),
 )
 
@@ -171,7 +173,42 @@ data class SharedMediaItem(
     val imageUri: String? = null,
     val documentUri: String? = null,
     val fileTypeLabel: String = "IMG",
+    val serverDocId: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
+)
+
+data class RemoteDocumentState(
+    val id: String,
+    val senderId: String,
+    val senderName: String,
+    val title: String,
+    val fileType: String,
+    val pageCount: Int,
+    val currentPage: Int,
+    val aspectRatio: Float = 16f / 9f,
+)
+
+data class RemoteSnapshotState(
+    val id: String,
+    val senderId: String,
+    val senderName: String,
+    val title: String,
+    val dataUrl: String,
+)
+
+data class ScreenRelayFrame(
+    val senderId: String,
+    val senderName: String,
+    val dataUrl: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+data class TtsNotice(
+    val senderName: String,
+    val text: String,
+    val timestamp: Long = System.currentTimeMillis(),
 )
 
 enum class ServerConnectionMode {
@@ -192,6 +229,28 @@ data class AppUpdateInfo(
     val hasUpdate: Boolean = false,
     val checkedAt: Long = 0L,
     val error: String? = null,
+)
+
+data class TurnServerConfig(
+    val urls: List<String> = emptyList(),
+    val username: String = "",
+    val credential: String = "",
+    val updatedAt: Long = 0L,
+    val source: String = "",
+)
+
+data class LiveKitTurnSyncState(
+    val serverUrl: String = "https://ziiyou.web.id",
+    val liveKitReady: Boolean = false,
+    val liveKitAuthValid: Boolean = true,
+    val liveKitUrl: String = "",
+    val liveKitStatus: String = "",
+    val turnReady: Boolean = false,
+    val turnUrl: String = "",
+    val turnStatus: String = "",
+    val serverHasIssue: Boolean = false,
+    val isRefreshing: Boolean = false,
+    val lastSyncedAt: Long = 0L,
 )
 
 data class LocalAccount(

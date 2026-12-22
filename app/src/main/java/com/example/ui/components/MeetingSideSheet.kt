@@ -35,6 +35,8 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +49,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -91,7 +94,8 @@ fun MeetingSideSheet(
     onSelectTab: (SidePanelTab) -> Unit,
     onDismiss: () -> Unit,
     onShareInvite: () -> Unit,
-    onSendMessage: (String) -> Unit,
+    onSendMessage: (String, Boolean) -> Unit,
+    onToggleTts: () -> Unit,
     onAddNote: (String) -> Unit,
     onDeleteNote: (String) -> Unit,
     onDownloadRecording: (RecordedClip) -> Unit,
@@ -219,10 +223,17 @@ fun MeetingSideSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val isHost = (!state.hostPeerId.isNullOrBlank() && p.id == state.hostPeerId) ||
+                                        (state.hostPeerId.isNullOrBlank() && p.isLocal)
                                     Text(
-                                        text = if (p.isLocal) tr(lang, "Host / Lokal", "Host / Local") else tr(lang, "Peserta", "Participant"),
+                                        text = when {
+                                            isHost && p.isLocal -> tr(lang, "Host / Anda", "Host / You")
+                                            isHost -> "Host"
+                                            p.isLocal -> tr(lang, "Peserta (Anda)", "Participant (You)")
+                                            else -> tr(lang, "Peserta", "Participant")
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (isHost) ZiiPurple else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 if (p.handRaised) {
@@ -303,7 +314,20 @@ fun MeetingSideSheet(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
-                                        Text(msg.senderName, style = MaterialTheme.typography.labelLarge, color = ZiiPurple)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(msg.senderName, style = MaterialTheme.typography.labelLarge, color = ZiiPurple)
+                                            if (msg.hasTts) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.VolumeUp,
+                                                    contentDescription = "TTS",
+                                                    tint = ZiiTeal,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                            }
+                                        }
                                         Text(
                                             timeFmt.format(Date(msg.timestamp)),
                                             style = MaterialTheme.typography.labelSmall,
@@ -321,8 +345,19 @@ fun MeetingSideSheet(
                             .fillMaxWidth()
                             .padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        IconButton(
+                            onClick = onToggleTts,
+                            modifier = Modifier.testTag("chat_tts_toggle_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (state.ttsEnabled) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
+                                contentDescription = tr(lang, "Aktifkan suara TTS", "Toggle TTS voice"),
+                                tint = if (state.ttsEnabled) ZiiTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         OutlinedTextField(
                             value = draft,
                             onValueChange = { draft = it },
@@ -337,7 +372,7 @@ fun MeetingSideSheet(
                         Surface(
                             onClick = {
                                 if (draft.isNotBlank()) {
-                                    onSendMessage(draft)
+                                    onSendMessage(draft, state.ttsEnabled)
                                     draft = ""
                                 }
                             },
@@ -584,7 +619,8 @@ private fun SideTabPill(
 ) {
     Row(
         modifier = modifier
-            .height(36.dp)
+            .minimumInteractiveComponentSize()
+            .height(40.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
             .clickable(onClick = onClick)

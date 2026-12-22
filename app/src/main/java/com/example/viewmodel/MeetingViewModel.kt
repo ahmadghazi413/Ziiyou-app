@@ -18,17 +18,23 @@ import com.example.model.AnnotationTool
 import com.example.model.AppLang
 import com.example.model.AppUpdateInfo
 import com.example.model.ChatMessage
+import com.example.model.LiveKitTurnSyncState
 import com.example.model.LobbyModal
 import com.example.model.MeetingNote
 import com.example.model.MeetingRecord
 import com.example.model.MeetingStatus
 import com.example.model.NetworkQuality
 import com.example.model.Participant
+import android.speech.tts.TextToSpeech
 import com.example.model.PresentationLayoutMode
 import com.example.model.RecordedClip
+import com.example.model.RemoteDocumentState
+import com.example.model.RemoteSnapshotState
+import com.example.model.ScreenRelayFrame
 import com.example.model.ServerConnectionMode
 import com.example.model.SharedMediaItem
 import com.example.model.SidePanelTab
+import com.example.model.TtsNotice
 import com.example.model.VirtualBgMode
 import com.example.model.VirtualBgPreset
 import com.example.network.MeetingNetworkClient
@@ -115,6 +121,14 @@ data class ZiiYouUiState(
     val meetingSlides: List<RenderedSlide> = emptyList(),
     val currentSlideIndex: Int = 0,
     val isLoadingDocument: Boolean = false,
+    val isUploadingDocument: Boolean = false,
+    val remoteDocument: RemoteDocumentState? = null,
+    val remoteSnapshot: RemoteSnapshotState? = null,
+    val remoteScreenRelay: ScreenRelayFrame? = null,
+    val hostPeerId: String? = null,
+    val hasRemotePassword: Boolean = false,
+    val ttsEnabled: Boolean = false,
+    val ttsBanner: TtsNotice? = null,
     val isRecording: Boolean = false,
     val recordingElapsedSec: Int = 0,
     val autoStoppedNotice: String? = null,
@@ -134,11 +148,25 @@ data class ZiiYouUiState(
     val remoteVideoSlots: List<RemoteVideoSlot> = emptyList(),
     val liveKitRoom: Room? = null,
     val localVideoPublication: TrackPublication? = null,
+    val liveKitTurnSync: LiveKitTurnSyncState = LiveKitTurnSyncState(serverUrl = DEFAULT_SERVER_URL),
     val updateInfo: AppUpdateInfo? = null,
     val isCheckingUpdate: Boolean = false,
 ) {
     val activeRoomNotes: List<MeetingNote>
         get() = notes.filter { it.roomCode == roomCode }
+
+    val isLocalHost: Boolean
+        get() = hostPeerId.isNullOrBlank() || hostPeerId == localPeerId
+
+    val activeAnnotationScopeKey: String
+        get() = when {
+            sharedMedia?.serverDocId != null -> "doc:${sharedMedia.serverDocId}:$currentSlideIndex"
+            remoteDocument != null -> "doc:${remoteDocument.id}:${remoteDocument.currentPage}"
+            remoteScreenRelay != null -> "screen"
+            remoteSnapshot != null -> "snapshot:${remoteSnapshot.id}"
+            sharedMedia != null -> "shared"
+            else -> "shared"
+        }
 
     val participants: List<Participant>
         get() {
@@ -171,11 +199,14 @@ class MeetingViewModel @JvmOverloads constructor(
 
     private var recordTimerJob: Job? = null
     private var toastJob: Job? = null
+    private var ttsBannerJob: Job? = null
     private var meetingsSyncJob: Job? = null
     private var notesSyncJob: Job? = null
     private var serverConnectJob: Job? = null
     private var observedUid: String? = null
     private var domainTransitionCache: String? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady: Boolean = false
 
     private val authStateListener = FirebaseAuth.AuthStateListener { auth ->
         val user = auth.currentUser
@@ -226,6 +257,7 @@ class MeetingViewModel @JvmOverloads constructor(
                 onUserAuthenticated(authUser)
             }
             domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
+            refreshLiveKitAndTurn(manual = false)
             checkForUpdates(silent = true)
         }
     }
@@ -267,6 +299,11 @@ class MeetingViewModel @JvmOverloads constructor(
             }
         }
         viewModelScope.launch {
+            networkClient.syncState.collect { sync ->
+                _uiState.update { it.copy(liveKitTurnSync = sync) }
+            }
+        }
+        viewModelScope.launch {
             networkClient.incomingEvents.collect { event ->
                 when (event) {
                     is RoomNetworkEvent.Chat -> {
@@ -276,6 +313,17 @@ class MeetingViewModel @JvmOverloads constructor(
                             } else {
                                 state.copy(messages = state.messages + event.message)
                             }
+                        }
+                        if (event.message.hasTts && _uiState.value.ttsEnabled) {
+                            speakWithLocalTts(event.message.senderName, event.message.text)
+                        }
+                    }
+                    is RoomNetworkEvent.ChatHistory -> {
+                        _uiState.update { state ->
+                            val merged = (state.messages + event.messages)
+                                .distinctBy { it.id }
+                                .sortedBy { it.timestamp }
+                            state.copy(messages = merged)
                         }
                     }
                     is RoomNetworkEvent.Stroke -> {
@@ -287,8 +335,119 @@ class MeetingViewModel @JvmOverloads constructor(
                             }
                         }
                     }
+                    is RoomNetworkEvent.StrokeHistory -> {
+                        _uiState.update { state ->
+                            val merged = (state.strokes + event.strokes).distinctBy { it.id }
+                            state.copy(strokes = merged)
+                        }
+                    }
+                    is RoomNetworkEvent.RemoveStroke -> {
+                        _uiState.update { state ->
+                            state.copy(strokes = state.strokes.filterNot { it.id == event.strokeId })
+                        }
+                    }
                     is RoomNetworkEvent.ClearStrokes -> {
-                        _uiState.update { it.copy(strokes = emptyList()) }
+                        _uiState.update { state ->
+                            val next = if (event.scopeKey.isNullOrBlank()) {
+                                emptyList()
+                            } else {
+                                state.strokes.filterNot { it.scopeKey == event.scopeKey }
+                            }
+                            state.copy(strokes = next)
+                        }
+                    }
+                    is RoomNetworkEvent.HostChanged -> {
+                        _uiState.update { it.copy(hostPeerId = event.hostPeerId) }
+                    }
+                    is RoomNetworkEvent.PasswordStatus -> {
+                        _uiState.update { it.copy(hasRemotePassword = event.hasPassword) }
+                    }
+                    is RoomNetworkEvent.DocumentUpdated -> {
+                        _uiState.update { state ->
+                            val doc = event.document
+                            if (doc != null && doc.senderId == state.localPeerId) {
+                                state.copy(
+                                    remoteDocument = doc,
+                                    sharedMedia = state.sharedMedia?.copy(serverDocId = doc.id),
+                                )
+                            } else {
+                                val nextStrokes = if (doc == null) {
+                                    state.strokes.filterNot { it.scopeKey.startsWith("doc:") }
+                                } else {
+                                    state.strokes
+                                }
+                                state.copy(
+                                    remoteDocument = doc,
+                                    strokes = nextStrokes,
+                                )
+                            }
+                        }
+                    }
+                    is RoomNetworkEvent.DocumentPageChanged -> {
+                        _uiState.update { state ->
+                            val doc = state.remoteDocument
+                            if (doc != null && doc.id == event.docId) {
+                                state.copy(
+                                    remoteDocument = doc.copy(
+                                        currentPage = event.pageIndex.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0)),
+                                    ),
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    }
+                    is RoomNetworkEvent.SnapshotUpdated -> {
+                        _uiState.update { state ->
+                            val snap = event.snapshot
+                            if (snap != null && snap.senderId == state.localPeerId && state.sharedMedia?.imageUri != null) {
+                                state
+                            } else {
+                                state.copy(remoteSnapshot = snap)
+                            }
+                        }
+                    }
+                    is RoomNetworkEvent.ScreenRelayUpdated -> {
+                        _uiState.update { it.copy(remoteScreenRelay = event.frame) }
+                    }
+                    is RoomNetworkEvent.ScreenRelayStopped -> {
+                        _uiState.update { state ->
+                            if (event.senderId.isBlank() || state.remoteScreenRelay?.senderId == event.senderId) {
+                                state.copy(remoteScreenRelay = null)
+                            } else {
+                                state
+                            }
+                        }
+                    }
+                    is RoomNetworkEvent.PresentationLayoutChanged -> {
+                        _uiState.update { it.copy(presentationLayout = event.layout) }
+                    }
+                    is RoomNetworkEvent.LocalQualityChanged -> {
+                        _uiState.update { it.copy(localNetworkQuality = event.quality) }
+                    }
+                    is RoomNetworkEvent.TtsAudioReceived -> {
+                        AudioCuePlayer.playBase64Audio(getApplication(), event.audioBase64)
+                        showTtsBanner(event.senderName, event.text)
+                    }
+                    is RoomNetworkEvent.RecordingNotice -> {
+                        AudioCuePlayer.playCue(
+                            getApplication(),
+                            if (event.started) R.raw.start_recording_ziiyou else R.raw.stop_recording_ziiyou,
+                        )
+                        val lang = _uiState.value.lang
+                        showToast(
+                            if (event.started) {
+                                tr(lang, "Perekaman dimulai di ruang rapat.", "Recording started in meeting room.")
+                            } else {
+                                tr(lang, "Perekaman dihentikan.", "Recording stopped.")
+                            },
+                        )
+                    }
+                    is RoomNetworkEvent.RoomEnded -> {
+                        val lang = _uiState.value.lang
+                        val by = event.byName?.let { " ($it)" }.orEmpty()
+                        showToast(tr(lang, "Rapat telah diakhiri oleh host$by.", "Meeting was ended by host$by."))
+                        leaveRoom(endForAll = false)
                     }
                     is RoomNetworkEvent.ErrorNotice -> showToast(event.message)
                 }
@@ -305,6 +464,7 @@ class MeetingViewModel @JvmOverloads constructor(
             firestore.ensureUserProfile(user, overrideName)
         }
         startMeetingsListener(user.uid)
+        refreshLiveKitAndTurn(manual = false)
     }
 
     private fun startMeetingsListener(uid: String) {
@@ -378,6 +538,9 @@ class MeetingViewModel @JvmOverloads constructor(
     fun updateDisplayName(name: String) {
         val clean = name.take(40)
         _uiState.update { it.copy(displayName = clean) }
+        if (_uiState.value.joined) {
+            networkClient.updateLocalState(name = clean.trim())
+        }
         viewModelScope.launch {
             storage.setDisplayName(clean)
             if (firebaseAuth.currentUser?.isEmailVerified == true && clean.trim().isNotEmpty()) {
@@ -386,18 +549,53 @@ class MeetingViewModel @JvmOverloads constructor(
         }
     }
 
-    fun updateServerUrl(rawUrl: String) {
-        val normalized = MeetingNetworkClient.normalizeServerUrl(rawUrl)
-            .ifBlank { DEFAULT_SERVER_URL }
-        _uiState.update { it.copy(serverUrl = normalized) }
-        viewModelScope.launch { storage.setServerUrl(normalized) }
+    fun updateServerUrl(@Suppress("UNUSED_PARAMETER") rawUrl: String) {
+        _uiState.update { it.copy(serverUrl = DEFAULT_SERVER_URL) }
+        viewModelScope.launch { storage.setServerUrl(DEFAULT_SERVER_URL) }
         showToast(
             tr(
                 _uiState.value.lang,
-                "Server rapat diatur ke: $normalized",
-                "Meeting server set to: $normalized",
+                "Server rapat dikunci & disinkronkan ke $DEFAULT_SERVER_URL",
+                "Meeting server is locked & synced to $DEFAULT_SERVER_URL",
             ),
         )
+    }
+
+    fun refreshLiveKitAndTurn(manual: Boolean = true) {
+        if (_uiState.value.liveKitTurnSync.isRefreshing) return
+        val lang = _uiState.value.lang
+        viewModelScope.launch {
+            val idToken = runCatching {
+                firebaseAuth.currentUser?.getIdToken(false)?.await()?.token
+            }.getOrNull()
+            if (domainTransitionCache == null) {
+                domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
+            }
+            val synced = networkClient.refreshLiveKitAndTurn(
+                firestore = firestore,
+                firebaseIdToken = idToken,
+                domainTransitionHost = domainTransitionCache,
+            )
+            if (_uiState.value.joined) {
+                connectCurrentRoomToServer()
+            }
+            if (manual) {
+                val summary = if (synced.liveKitReady || synced.turnReady) {
+                    tr(
+                        lang,
+                        "LiveKit & TURN disinkronkan ke ziiyou.web.id",
+                        "LiveKit & TURN synced to ziiyou.web.id",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "Refresh selesai: ${synced.liveKitStatus.ifBlank { synced.turnStatus }}",
+                        "Refresh complete: ${synced.liveKitStatus.ifBlank { synced.turnStatus }}",
+                    )
+                }
+                showToast(summary)
+            }
+        }
     }
 
     fun updateRoomPassword(password: String) {
@@ -512,9 +710,23 @@ class MeetingViewModel @JvmOverloads constructor(
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 isLoadingDocument = false,
+                isUploadingDocument = false,
                 shareDialogOpen = false,
                 strokes = emptyList(),
             )
+        }
+        if (state.joined) {
+            networkClient.updateLocalState(screenSharing = true)
+            viewModelScope.launch {
+                val dataUrl = DocumentRenderer.encodeImageUriToDataUrl(getApplication(), uri)
+                if (dataUrl != null) {
+                    networkClient.sendSnapshotShare(
+                        id = item.id,
+                        dataUrl = dataUrl,
+                        title = label,
+                    )
+                }
+            }
         }
         showToast(tr(state.lang, "Gambar dibagikan ke ruang rapat", "Image shared to meeting room"))
     }
@@ -527,6 +739,7 @@ class MeetingViewModel @JvmOverloads constructor(
             it.copy(
                 shareDialogOpen = false,
                 isLoadingDocument = true,
+                isUploadingDocument = false,
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 strokes = emptyList(),
@@ -581,40 +794,107 @@ class MeetingViewModel @JvmOverloads constructor(
                     isLoadingDocument = false,
                 )
             }
-            showToast(
-                tr(
-                    lang,
-                    "Materi dibuka (${slides.size} halaman): $displayName",
-                    "Document loaded (${slides.size} pages): $displayName",
-                ),
-            )
+
+            if (_uiState.value.joined) {
+                networkClient.updateLocalState(screenSharing = true)
+                _uiState.update { it.copy(isUploadingDocument = true) }
+                val (aspectRatio, dataUrls) = DocumentRenderer.encodeSlidesToJpegDataUrls(slides)
+                val uploadRes = networkClient.uploadDocumentToServer(
+                    roomCode = _uiState.value.roomCode,
+                    peerId = _uiState.value.localPeerId,
+                    title = displayName,
+                    fileType = extLabel.lowercase(Locale.ROOT),
+                    aspectRatio = aspectRatio,
+                    pagesDataUrls = dataUrls,
+                )
+                uploadRes.onSuccess { doc ->
+                    _uiState.update { current ->
+                        current.copy(
+                            isUploadingDocument = false,
+                            remoteDocument = doc,
+                            sharedMedia = current.sharedMedia?.copy(serverDocId = doc.id),
+                        )
+                    }
+                    showToast(
+                        tr(
+                            lang,
+                            "Materi disinkronkan ke web (${doc.pageCount} hal): $displayName",
+                            "Presentation synced to web (${doc.pageCount} pages): $displayName",
+                        ),
+                    )
+                }.onFailure { err ->
+                    _uiState.update { it.copy(isUploadingDocument = false) }
+                    showToast(
+                        tr(
+                            lang,
+                            "Dibuka lokal (${slides.size} hal), gagal unggah ke web: ${err.localizedMessage}",
+                            "Opened locally (${slides.size} pages), web upload failed: ${err.localizedMessage}",
+                        ),
+                    )
+                }
+            } else {
+                showToast(
+                    tr(
+                        lang,
+                        "Materi dibuka (${slides.size} halaman): $displayName",
+                        "Document loaded (${slides.size} pages): $displayName",
+                    ),
+                )
+            }
         }
     }
 
     fun nextSlide() {
-        _uiState.update { state ->
-            if (state.meetingSlides.isEmpty()) state
-            else state.copy(currentSlideIndex = (state.currentSlideIndex + 1).coerceAtMost(state.meetingSlides.lastIndex))
+        val state = _uiState.value
+        if (state.meetingSlides.isEmpty()) return
+        val next = (state.currentSlideIndex + 1).coerceAtMost(state.meetingSlides.lastIndex)
+        _uiState.update { it.copy(currentSlideIndex = next) }
+        val serverDocId = state.sharedMedia?.serverDocId
+        if (state.joined && !serverDocId.isNullOrBlank()) {
+            networkClient.sendDocumentPage(serverDocId, next)
         }
     }
 
     fun prevSlide() {
-        _uiState.update { state ->
-            if (state.meetingSlides.isEmpty()) state
-            else state.copy(currentSlideIndex = (state.currentSlideIndex - 1).coerceAtLeast(0))
+        val state = _uiState.value
+        if (state.meetingSlides.isEmpty()) return
+        val prev = (state.currentSlideIndex - 1).coerceAtLeast(0)
+        _uiState.update { it.copy(currentSlideIndex = prev) }
+        val serverDocId = state.sharedMedia?.serverDocId
+        if (state.joined && !serverDocId.isNullOrBlank()) {
+            networkClient.sendDocumentPage(serverDocId, prev)
         }
     }
 
+    fun buildRemoteDocumentPageUrl(doc: RemoteDocumentState): String =
+        networkClient.buildDocumentPageUrl(
+            roomCode = _uiState.value.roomCode,
+            docId = doc.id,
+            pageIndex = doc.currentPage,
+            peerId = _uiState.value.localPeerId,
+        )
+
     fun stopSharing() {
+        val state = _uiState.value
+        val hadImage = state.sharedMedia?.imageUri != null
+        val hadDoc = state.sharedMedia?.serverDocId != null || state.sharedMedia?.documentUri != null
         _uiState.update {
             it.copy(
                 sharedMedia = null,
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 isLoadingDocument = false,
+                isUploadingDocument = false,
                 annotateOpen = false,
                 strokes = emptyList(),
+                remoteDocument = if (it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
+                remoteSnapshot = if (it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
             )
+        }
+        if (state.joined) {
+            if (hadImage) networkClient.sendSnapshotClear()
+            if (hadDoc) networkClient.sendDocumentClear()
+            networkClient.updateLocalState(screenSharing = false)
         }
     }
 
@@ -634,15 +914,24 @@ class MeetingViewModel @JvmOverloads constructor(
                 domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
             }
             networkClient.connectToRoom(
-                serverUrl = state.serverUrl,
+                serverUrl = DEFAULT_SERVER_URL,
                 domainTransitionHost = domainTransitionCache,
                 roomCode = state.roomCode,
                 displayName = state.displayName.trim().ifEmpty { tr(state.lang, "Peserta", "Participant") },
                 localPeerId = state.localPeerId,
                 password = state.roomPassword,
                 firebaseIdToken = idToken,
+                firestore = firestore,
                 camOn = state.camOn,
                 micOn = state.micOn,
+                screenSharing = state.sharedMedia != null,
+                handRaised = state.handRaised,
+                isCreator = state.meetings.any {
+                    it.roomCode == state.roomCode &&
+                        (firebaseAuth.currentUser?.uid?.isNotBlank() == true) &&
+                        it.ownerId == firebaseAuth.currentUser?.uid
+                },
+                userUid = firebaseAuth.currentUser?.uid.orEmpty(),
             )
         }
     }
@@ -833,6 +1122,9 @@ class MeetingViewModel @JvmOverloads constructor(
         val state = _uiState.value
         serverConnectJob?.cancel()
         serverConnectJob = null
+        if (endForAll) {
+            networkClient.sendEndRoomForAll()
+        }
         networkClient.disconnect()
         notesSyncJob?.cancel()
         notesSyncJob = null
@@ -863,6 +1155,13 @@ class MeetingViewModel @JvmOverloads constructor(
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 isLoadingDocument = false,
+                isUploadingDocument = false,
+                remoteDocument = null,
+                remoteSnapshot = null,
+                remoteScreenRelay = null,
+                hostPeerId = null,
+                hasRemotePassword = false,
+                ttsBanner = null,
                 strokes = emptyList(),
                 handRaised = false,
                 pinnedPeerId = null,
@@ -897,14 +1196,56 @@ class MeetingViewModel @JvmOverloads constructor(
         it.copy(pinnedPeerId = if (it.pinnedPeerId == peerId) null else peerId)
     }
 
-    fun togglePresentationLayout() = _uiState.update {
-        it.copy(
-            presentationLayout = if (it.presentationLayout == PresentationLayoutMode.TOP_BOTTOM) {
-                PresentationLayoutMode.SIDE_BY_SIDE
+    fun togglePresentationLayout() {
+        val next = if (_uiState.value.presentationLayout == PresentationLayoutMode.TOP_BOTTOM) {
+            PresentationLayoutMode.SIDE_BY_SIDE
+        } else {
+            PresentationLayoutMode.TOP_BOTTOM
+        }
+        _uiState.update { it.copy(presentationLayout = next) }
+        if (_uiState.value.joined) {
+            networkClient.sendPresentationLayout(next)
+        }
+    }
+
+    fun toggleTtsEnabled() {
+        val next = !_uiState.value.ttsEnabled
+        _uiState.update { it.copy(ttsEnabled = next) }
+        if (next && textToSpeech == null) {
+            textToSpeech = TextToSpeech(getApplication()) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    val loc = if (_uiState.value.lang == AppLang.EN) Locale.US else Locale.forLanguageTag("id-ID")
+                    runCatching { textToSpeech?.language = loc }
+                }
+            }
+        }
+        showToast(
+            if (next) {
+                tr(_uiState.value.lang, "Suara TTS obrolan aktif", "Chat TTS voice enabled")
             } else {
-                PresentationLayoutMode.TOP_BOTTOM
+                tr(_uiState.value.lang, "Suara TTS obrolan nonaktif", "Chat TTS voice disabled")
             },
         )
+    }
+
+    private fun speakWithLocalTts(senderName: String, text: String) {
+        if (!ttsReady) return
+        val clean = text.trim().take(240)
+        if (clean.isEmpty()) return
+        runCatching {
+            textToSpeech?.speak(clean, TextToSpeech.QUEUE_ADD, null, UUID.randomUUID().toString())
+        }
+        showTtsBanner(senderName, clean)
+    }
+
+    private fun showTtsBanner(senderName: String, text: String) {
+        ttsBannerJob?.cancel()
+        _uiState.update { it.copy(ttsBanner = TtsNotice(senderName = senderName, text = text)) }
+        ttsBannerJob = viewModelScope.launch {
+            delay(4000L)
+            _uiState.update { it.copy(ttsBanner = null) }
+        }
     }
 
     fun toggleAnnotateOpen() = _uiState.update { it.copy(annotateOpen = !it.annotateOpen) }
@@ -917,30 +1258,39 @@ class MeetingViewModel @JvmOverloads constructor(
     }
 
     fun addStroke(stroke: AnnotationStroke) {
-        _uiState.update { it.copy(strokes = it.strokes + stroke) }
+        val scoped = stroke.copy(scopeKey = _uiState.value.activeAnnotationScopeKey)
+        _uiState.update { it.copy(strokes = it.strokes + scoped) }
         if (_uiState.value.joined) {
-            networkClient.sendAnnotationStroke(stroke)
+            networkClient.sendAnnotationStroke(scoped)
         }
     }
 
     fun removeStrokeById(id: String) {
         _uiState.update { it.copy(strokes = it.strokes.filterNot { s -> s.id == id }) }
+        if (_uiState.value.joined) {
+            networkClient.sendRemoveStroke(id)
+        }
     }
 
     fun undoLastStroke() {
+        val lastId = _uiState.value.strokes.lastOrNull()?.id ?: return
         _uiState.update { state ->
             if (state.strokes.isEmpty()) state else state.copy(strokes = state.strokes.dropLast(1))
+        }
+        if (_uiState.value.joined) {
+            networkClient.sendRemoveStroke(lastId)
         }
     }
 
     fun clearStrokes() {
-        _uiState.update { it.copy(strokes = emptyList()) }
+        val scope = _uiState.value.activeAnnotationScopeKey
+        _uiState.update { it.copy(strokes = it.strokes.filterNot { s -> s.scopeKey == scope }) }
         if (_uiState.value.joined) {
-            networkClient.sendClearStrokes()
+            networkClient.sendClearStrokes(scope)
         }
     }
 
-    fun sendChatMessage(text: String) {
+    fun sendChatMessage(text: String, hasTts: Boolean = false) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         val state = _uiState.value
@@ -948,10 +1298,14 @@ class MeetingViewModel @JvmOverloads constructor(
             senderId = state.localPeerId,
             senderName = state.displayName.ifBlank { tr(state.lang, "Anda", "You") },
             text = clean,
+            hasTts = hasTts,
         )
         _uiState.update { it.copy(messages = it.messages + msg) }
         if (state.joined) {
             networkClient.sendChat(msg)
+        }
+        if (hasTts && state.ttsEnabled) {
+            speakWithLocalTts(msg.senderName, msg.text)
         }
     }
 
@@ -1000,6 +1354,7 @@ class MeetingViewModel @JvmOverloads constructor(
 
     private fun startRecordingInternal() {
         AudioCuePlayer.playCue(getApplication(), R.raw.start_recording_ziiyou)
+        if (_uiState.value.joined) networkClient.sendRecordingNotice(started = true)
         val audioCaptured = recorder.startRecording(_uiState.value.roomCode)
         _uiState.update { it.copy(isRecording = true, recordingElapsedSec = 0) }
         if (!audioCaptured) {
@@ -1030,6 +1385,7 @@ class MeetingViewModel @JvmOverloads constructor(
         recordTimerJob?.cancel()
         recordTimerJob = null
         AudioCuePlayer.playCue(getApplication(), R.raw.stop_recording_ziiyou)
+        if (_uiState.value.joined) networkClient.sendRecordingNotice(started = false)
         val state = _uiState.value
         val elapsed = state.recordingElapsedSec.coerceAtLeast(1)
         val savedFile = recorder.stopRecording(
@@ -1362,5 +1718,11 @@ class MeetingViewModel @JvmOverloads constructor(
         recorder.release()
         recordTimerJob?.cancel()
         toastJob?.cancel()
+        ttsBannerJob?.cancel()
+        runCatching {
+            textToSpeech?.stop()
+            textToSpeech?.shutdown()
+        }
+        textToSpeech = null
     }
 }

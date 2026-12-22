@@ -133,6 +133,6 @@ fun formatInviteMessage(
     if (!password.isNullOrBlank()) {
         lines.add("Password: ${password.trim()}")
     }
-    lines.add("${if (lang == AppLang.EN) "Join Link" else "Link Gabung"}: https://ziiyou.com/?room=$roomCode")
+    lines.add("${if (lang == AppLang.EN) "Join Link" else "Link Gabung"}: https://ziiyou.web.id/?room=$roomCode")
     return lines.joinToString("\n")
 }
