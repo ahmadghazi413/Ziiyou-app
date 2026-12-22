@@ -149,6 +149,7 @@ private fun ZiiYouApp(
                     onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
                     onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
                     onSignInWithGoogle = viewModel::signInWithGoogle,
+                    onSignInWithGoogleBrowser = viewModel::signInWithGoogleBrowser,
                     onSignOut = { viewModel.signOut(context) },
                 )
             } else {
@@ -171,7 +172,6 @@ private fun ZiiYouApp(
                     onTogglePresentationLayout = viewModel::togglePresentationLayout,
                     onTogglePinPeer = viewModel::togglePin,
                     onReconnectServer = viewModel::reconnectToServer,
-                    onRefreshLiveKitTurn = { viewModel.refreshLiveKitAndTurn(manual = true) },
                     onToggleRecording = viewModel::toggleRecording,
                     onToggleSideTab = viewModel::toggleSideTab,
                     onToggleInfoPopover = viewModel::toggleInfoPopover,

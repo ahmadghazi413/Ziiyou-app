@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -9,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -81,7 +83,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,6 +104,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.R
 import com.example.model.AnnotationStroke
 import com.example.model.AnnotationTool
@@ -156,7 +165,6 @@ fun MeetingRoomScreen(
     onTogglePresentationLayout: () -> Unit,
     onTogglePinPeer: (String) -> Unit,
     onReconnectServer: () -> Unit,
-    onRefreshLiveKitTurn: () -> Unit,
     onToggleRecording: () -> Unit,
     onToggleSideTab: (SidePanelTab) -> Unit,
     onToggleInfoPopover: () -> Unit,
@@ -383,20 +391,12 @@ fun MeetingRoomScreen(
                                                 ServerConnectionMode.WEBSOCKET -> tr(lang, "Terhubung via WebSocket (sinkron ziiyou.web.id)", "Connected via WebSocket (ziiyou.web.id)")
                                                 ServerConnectionMode.CONNECTING -> tr(lang, "Menghubungkan ke ziiyou.web.id...", "Connecting to ziiyou.web.id...")
                                                 ServerConnectionMode.ERROR -> state.connectionDetail.ifBlank {
-                                                    tr(lang, "Server belum merespons. Coba Refresh LiveKit & TURN.", "Server unreachable. Try Refresh LiveKit & TURN.")
+                                                    tr(lang, "Server belum merespons. Coba hubungkan ulang.", "Server unreachable. Try reconnecting.")
                                                 }
                                                 ServerConnectionMode.OFFLINE -> tr(lang, "Mode lokal", "Local mode")
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        Text(
-                                            text = "TURN: ${state.liveKitTurnSync.turnStatus.ifBlank { "Auto" }}",
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -407,25 +407,6 @@ fun MeetingRoomScreen(
                                         tint = ZiiPurple,
                                         modifier = Modifier.size(18.dp),
                                     )
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = onRefreshLiveKitTurn,
-                                enabled = !state.liveKitTurnSync.isRefreshing,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("room_refresh_livekit_turn_button"),
-                            ) {
-                                if (state.liveKitTurnSync.isRefreshing) {
-                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(tr(lang, "Menyegarkan LiveKit & TURN...", "Refreshing LiveKit & TURN..."))
-                                } else {
-                                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(tr(lang, "Refresh LiveKit & TURN", "Refresh LiveKit & TURN"))
                                 }
                             }
                             Button(
@@ -476,266 +457,417 @@ fun MeetingRoomScreen(
                             state.strokes.filter { it.scopeKey == activeScope || it.scopeKey == "shared" }
                         }
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MaterialTheme.colorScheme.surface)
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp)),
-                        ) {
-                            // Presentation Header Bar
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(ZiiEmerald.copy(alpha = 0.16f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = headerTypeLabel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = ZiiEmerald,
-                                        )
-                                    }
-                                    Text(
-                                        text = headerTitle,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (state.isUploadingDocument) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(12.dp),
-                                            strokeWidth = 1.8.dp,
-                                            color = ZiiPurple,
-                                        )
-                                    }
-                                }
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Surface(
-                                        onClick = onTogglePresentationLayout,
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        modifier = Modifier.testTag("toggle_presentation_layout_button"),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.padding(6.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Icon(
-                                                imageVector = if (state.presentationLayout == PresentationLayoutMode.TOP_BOTTOM) {
-                                                    Icons.Outlined.ViewWeek
-                                                } else {
-                                                    Icons.Outlined.ViewAgenda
-                                                },
-                                                contentDescription = tr(lang, "Ubah tata letak", "Switch layout"),
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                    }
-                                    Surface(
-                                        onClick = onToggleAnnotate,
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (state.annotateOpen) ZiiPurple else MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (state.annotateOpen) ZiiPurple else MaterialTheme.colorScheme.outline,
-                                        ),
-                                        modifier = Modifier.testTag("toggle_annotate_button"),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Draw,
-                                                contentDescription = null,
-                                                tint = if (state.annotateOpen) Color.White else MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Text(
-                                                text = tr(lang, "Coret", "Draw"),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (state.annotateOpen) Color.White else MaterialTheme.colorScheme.onSurface,
-                                            )
-                                        }
-                                    }
-                                    if (isLocalPresenter) {
-                                        Surface(
-                                            onClick = onStopSharing,
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = ZiiRed,
-                                            modifier = Modifier.testTag("stop_share_button"),
-                                        ) {
-                                            Text(
-                                                text = "Stop",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            )
-                                        }
-                                    }
+                        var remoteDocRetryKey by remember(remoteDoc?.id, remoteDoc?.currentPage) { mutableIntStateOf(0) }
+                        val relayBmp by produceState<Bitmap?>(initialValue = null, key1 = remoteRelay?.dataUrl) {
+                            val dataUrl = remoteRelay?.dataUrl ?: return@produceState
+                            val decoded = withContext(Dispatchers.Default) {
+                                DocumentRenderer.decodeDataUrlToBitmap(dataUrl, maxWidth = 1440)
+                            }
+                            if (decoded != null) {
+                                value = decoded
+                            }
+                        }
+                        val snapBmp by produceState<Bitmap?>(initialValue = null, key1 = remoteSnap?.id, key2 = remoteSnap?.dataUrl) {
+                            val dataUrl = remoteSnap?.dataUrl
+                            value = if (dataUrl.isNullOrBlank()) {
+                                null
+                            } else {
+                                withContext(Dispatchers.Default) {
+                                    DocumentRenderer.decodeDataUrlToBitmap(dataUrl, maxWidth = 1440)
                                 }
                             }
+                        }
 
-                            // Annotation Toolbar
-                            AnimatedVisibility(visible = state.annotateOpen) {
+                        val presentationCard: @Composable (Modifier) -> Unit = { cardModifier ->
+                            Column(
+                                modifier = cardModifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp)),
+                            ) {
+                                // Presentation Header Bar
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
-                                        .background(MaterialTheme.colorScheme.surface)
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    ToolChip(Icons.Outlined.Draw, state.annotateTool == AnnotationTool.PEN) {
-                                        onSelectAnnotateTool(AnnotationTool.PEN)
-                                    }
-                                    ToolChip(Icons.Outlined.Brush, state.annotateTool == AnnotationTool.HIGHLIGHTER) {
-                                        onSelectAnnotateTool(AnnotationTool.HIGHLIGHTER)
-                                    }
-                                    ToolChip(Icons.AutoMirrored.Outlined.ArrowForward, state.annotateTool == AnnotationTool.ARROW) {
-                                        onSelectAnnotateTool(AnnotationTool.ARROW)
-                                    }
-                                    ToolChip(Icons.Outlined.CropSquare, state.annotateTool == AnnotationTool.RECT) {
-                                        onSelectAnnotateTool(AnnotationTool.RECT)
-                                    }
-                                    ToolChip(Icons.Outlined.CleaningServices, state.annotateTool == AnnotationTool.ERASER) {
-                                        onSelectAnnotateTool(AnnotationTool.ERASER)
-                                    }
-                                    Spacer(Modifier.width(4.dp))
-                                    ANNOTATION_COLORS.forEach { hex ->
-                                        val selected = state.annotateColorHex == hex && state.annotateTool != AnnotationTool.ERASER
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
                                         Box(
                                             modifier = Modifier
-                                                .minimumInteractiveComponentSize()
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(hex))
-                                                .border(
-                                                    width = if (selected) 2.5.dp else 1.dp,
-                                                    color = if (selected) ZiiPurple else MaterialTheme.colorScheme.outline,
-                                                    shape = CircleShape,
-                                                )
-                                                .clickable { onSelectAnnotateColor(hex) },
-                                        )
-                                    }
-                                    Spacer(Modifier.width(4.dp))
-                                    IconButton(
-                                        onClick = onUndoStroke,
-                                        enabled = scopedStrokes.isNotEmpty(),
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", modifier = Modifier.size(18.dp))
-                                    }
-                                    IconButton(
-                                        onClick = onClearStrokes,
-                                        enabled = scopedStrokes.isNotEmpty(),
-                                    ) {
-                                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear", tint = ZiiRed, modifier = Modifier.size(18.dp))
-                                    }
-                                }
-                            }
-
-                            // Shared Content + Touch Annotation Canvas
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .background(Color(0xFF0F172A)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (localMedia?.imageUri != null) {
-                                    AsyncImage(
-                                        model = localMedia.imageUri,
-                                        contentDescription = localMedia.title,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                } else if (localMedia != null && state.isLoadingDocument) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        modifier = Modifier.padding(24.dp),
-                                    ) {
-                                        CircularProgressIndicator(color = ZiiTeal)
-                                        Text(
-                                            text = tr(lang, "Membuka materi ${localMedia.title}...", "Loading ${localMedia.title}..."),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = Color.White,
-                                        )
-                                    }
-                                } else if (localMedia != null && state.meetingSlides.isNotEmpty()) {
-                                    val safeIndex = state.currentSlideIndex.coerceIn(0, state.meetingSlides.lastIndex)
-                                    val slide = state.meetingSlides[safeIndex]
-                                    if (slide.bitmap != null) {
-                                        Image(
-                                            bitmap = slide.bitmap.asImageBitmap(),
-                                            contentDescription = slide.title,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    } else {
-                                        LazyColumn(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .background(if (slide.isWarning) Color(0xFF1E1B2E) else Color(0xFFF8FAFC))
-                                                .padding(horizontal = 20.dp, vertical = 20.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(ZiiEmerald.copy(alpha = 0.16f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
                                         ) {
-                                            item {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = if (slide.isWarning) Icons.Outlined.WarningAmber else Icons.Outlined.Description,
-                                                        contentDescription = null,
-                                                        tint = if (slide.isWarning) ZiiAmber else ZiiPurple,
-                                                        modifier = Modifier.size(22.dp),
-                                                    )
-                                                    Text(
-                                                        text = slide.title,
-                                                        style = MaterialTheme.typography.titleMedium,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (slide.isWarning) Color.White else Color(0xFF0F172A),
-                                                    )
-                                                }
-                                                Spacer(Modifier.height(6.dp))
-                                                HorizontalDivider(
-                                                    color = if (slide.isWarning) Color.White.copy(alpha = 0.2f) else Color(0xFFCBD5E1),
+                                            Text(
+                                                text = headerTypeLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = ZiiEmerald,
+                                            )
+                                        }
+                                        Text(
+                                            text = headerTitle,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (state.isUploadingDocument) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(12.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = ZiiPurple,
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Surface(
+                                            onClick = onTogglePresentationLayout,
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("toggle_presentation_layout_button"),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (state.presentationLayout == PresentationLayoutMode.TOP_BOTTOM) {
+                                                        Icons.Outlined.ViewWeek
+                                                    } else {
+                                                        Icons.Outlined.ViewAgenda
+                                                    },
+                                                    contentDescription = tr(lang, "Ubah tata letak", "Switch layout"),
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(16.dp),
                                                 )
                                             }
-                                            items(slide.bodyLines) { line ->
+                                        }
+                                        Surface(
+                                            onClick = onToggleAnnotate,
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (state.annotateOpen) ZiiPurple else MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (state.annotateOpen) ZiiPurple else MaterialTheme.colorScheme.outline,
+                                            ),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("toggle_annotate_button"),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Draw,
+                                                    contentDescription = null,
+                                                    tint = if (state.annotateOpen) Color.White else MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
                                                 Text(
-                                                    text = "• $line",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = if (slide.isWarning) Color(0xFFE2E8F0) else Color(0xFF1E293B),
+                                                    text = tr(lang, "Coret", "Draw"),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (state.annotateOpen) Color.White else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                        if (isLocalPresenter) {
+                                            Surface(
+                                                onClick = onStopSharing,
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = ZiiRed,
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("stop_share_button"),
+                                            ) {
+                                                Text(
+                                                    text = "Stop",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                                 )
                                             }
                                         }
                                     }
+                                }
 
-                                    if (state.meetingSlides.size > 1) {
+                                // Annotation Toolbar
+                                AnimatedVisibility(visible = state.annotateOpen) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .background(MaterialTheme.colorScheme.surface)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        ToolChip(Icons.Outlined.Draw, state.annotateTool == AnnotationTool.PEN) {
+                                            onSelectAnnotateTool(AnnotationTool.PEN)
+                                        }
+                                        ToolChip(Icons.Outlined.Brush, state.annotateTool == AnnotationTool.HIGHLIGHTER) {
+                                            onSelectAnnotateTool(AnnotationTool.HIGHLIGHTER)
+                                        }
+                                        ToolChip(Icons.AutoMirrored.Outlined.ArrowForward, state.annotateTool == AnnotationTool.ARROW) {
+                                            onSelectAnnotateTool(AnnotationTool.ARROW)
+                                        }
+                                        ToolChip(Icons.Outlined.CropSquare, state.annotateTool == AnnotationTool.RECT) {
+                                            onSelectAnnotateTool(AnnotationTool.RECT)
+                                        }
+                                        ToolChip(Icons.Outlined.CleaningServices, state.annotateTool == AnnotationTool.ERASER) {
+                                            onSelectAnnotateTool(AnnotationTool.ERASER)
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        ANNOTATION_COLORS.forEach { hex ->
+                                            val selected = state.annotateColorHex == hex && state.annotateTool != AnnotationTool.ERASER
+                                            Box(
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(hex))
+                                                    .border(
+                                                        width = if (selected) 2.5.dp else 1.dp,
+                                                        color = if (selected) ZiiPurple else MaterialTheme.colorScheme.outline,
+                                                        shape = CircleShape,
+                                                    )
+                                                    .clickable { onSelectAnnotateColor(hex) },
+                                            )
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        IconButton(
+                                            onClick = onUndoStroke,
+                                            enabled = scopedStrokes.isNotEmpty(),
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(
+                                            onClick = onClearStrokes,
+                                            enabled = scopedStrokes.isNotEmpty(),
+                                        ) {
+                                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear", tint = ZiiRed, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+
+                                // Shared Content + Touch Annotation Canvas
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .background(Color(0xFF0F172A)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (localMedia?.imageUri != null) {
+                                        SubcomposeAsyncImage(
+                                            model = localMedia.imageUri,
+                                            contentDescription = localMedia.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                            loading = { CircularProgressIndicator(color = ZiiTeal) },
+                                            error = {
+                                                Text(
+                                                    text = tr(lang, "Gagal memuat gambar.", "Failed to load image."),
+                                                    color = Color(0xFFCBD5E1),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            },
+                                        )
+                                    } else if (localMedia != null && state.isLoadingDocument) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                                            modifier = Modifier.padding(24.dp),
+                                        ) {
+                                            CircularProgressIndicator(color = ZiiTeal)
+                                            Text(
+                                                text = tr(lang, "Membuka materi ${localMedia.title}...", "Loading ${localMedia.title}..."),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = Color.White,
+                                            )
+                                        }
+                                    } else if (localMedia != null && state.meetingSlides.isNotEmpty()) {
+                                        val safeIndex = state.currentSlideIndex.coerceIn(0, state.meetingSlides.lastIndex)
+                                        val slide = state.meetingSlides[safeIndex]
+                                        if (slide.bitmap != null) {
+                                            Image(
+                                                bitmap = slide.bitmap.asImageBitmap(),
+                                                contentDescription = slide.title,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            LazyColumn(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(if (slide.isWarning) Color(0xFF1E1B2E) else Color(0xFFF8FAFC))
+                                                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                item {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (slide.isWarning) Icons.Outlined.WarningAmber else Icons.Outlined.Description,
+                                                            contentDescription = null,
+                                                            tint = if (slide.isWarning) ZiiAmber else ZiiPurple,
+                                                            modifier = Modifier.size(22.dp),
+                                                        )
+                                                        Text(
+                                                            text = slide.title,
+                                                            style = MaterialTheme.typography.titleMedium,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (slide.isWarning) Color.White else Color(0xFF0F172A),
+                                                        )
+                                                    }
+                                                    Spacer(Modifier.height(6.dp))
+                                                    HorizontalDivider(
+                                                        color = if (slide.isWarning) Color.White.copy(alpha = 0.2f) else Color(0xFFCBD5E1),
+                                                    )
+                                                }
+                                                items(slide.bodyLines) { line ->
+                                                    Text(
+                                                        text = "• $line",
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = if (slide.isWarning) Color(0xFFE2E8F0) else Color(0xFF1E293B),
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (state.meetingSlides.size > 1) {
+                                            Surface(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomCenter)
+                                                    .padding(bottom = 12.dp),
+                                                shape = CircleShape,
+                                                color = Color(0xCC0F172A),
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                                ) {
+                                                    IconButton(
+                                                        onClick = onPrevSlide,
+                                                        enabled = safeIndex > 0,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
+                                                            contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
+                                                            tint = if (safeIndex > 0) Color.White else Color.Gray,
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "${safeIndex + 1} / ${state.meetingSlides.size}",
+                                                        fontFamily = JetBrainsMonoFamily,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White,
+                                                    )
+                                                    IconButton(
+                                                        onClick = onNextSlide,
+                                                        enabled = safeIndex < state.meetingSlides.lastIndex,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                                            contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
+                                                            tint = if (safeIndex < state.meetingSlides.lastIndex) Color.White else Color.Gray,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if (remoteRelay != null) {
+                                        val frame = relayBmp
+                                        if (frame != null) {
+                                            Image(
+                                                bitmap = frame.asImageBitmap(),
+                                                contentDescription = remoteRelay.senderName,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                CircularProgressIndicator(color = ZiiTeal)
+                                                Text(
+                                                    text = tr(lang, "Memuat siaran layar...", "Loading shared screen..."),
+                                                    color = Color(0xFFCBD5E1),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            }
+                                        }
+                                    } else if (remoteDoc != null) {
+                                        val pageUrl = remember(
+                                            remoteDoc.id,
+                                            remoteDoc.currentPage,
+                                            state.roomCode,
+                                            state.localPeerId,
+                                            remoteDocRetryKey,
+                                        ) {
+                                            val base = onBuildRemoteDocPageUrl(remoteDoc)
+                                            if (remoteDocRetryKey == 0) base else "$base&retry=$remoteDocRetryKey"
+                                        }
+                                        SubcomposeAsyncImage(
+                                            model = pageUrl,
+                                            contentDescription = remoteDoc.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                            loading = {
+                                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                    CircularProgressIndicator(color = ZiiTeal)
+                                                }
+                                            },
+                                            error = {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .padding(20.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Center,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.WarningAmber,
+                                                        contentDescription = null,
+                                                        tint = ZiiAmber,
+                                                        modifier = Modifier.size(32.dp),
+                                                    )
+                                                    Spacer(Modifier.height(8.dp))
+                                                    Text(
+                                                        text = tr(lang, "Halaman gagal dimuat dari server.", "Failed to load page from server."),
+                                                        color = Color(0xFFE2E8F0),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                    )
+                                                    Spacer(Modifier.height(8.dp))
+                                                    OutlinedButton(
+                                                        onClick = { remoteDocRetryKey++ },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                    ) {
+                                                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text(tr(lang, "Muat ulang", "Retry"))
+                                                    }
+                                                }
+                                            },
+                                        )
                                         Surface(
                                             modifier = Modifier
                                                 .align(Alignment.BottomCenter)
@@ -743,132 +875,155 @@ fun MeetingRoomScreen(
                                             shape = CircleShape,
                                             color = Color(0xCC0F172A),
                                         ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                modifier = Modifier.padding(horizontal = 6.dp),
-                                            ) {
-                                                IconButton(
-                                                    onClick = onPrevSlide,
-                                                    enabled = safeIndex > 0,
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
-                                                        contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
-                                                        tint = if (safeIndex > 0) Color.White else Color.Gray,
-                                                    )
-                                                }
-                                                Text(
-                                                    text = "${safeIndex + 1} / ${state.meetingSlides.size}",
-                                                    fontFamily = JetBrainsMonoFamily,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = Color.White,
+                                            Text(
+                                                text = "${remoteDoc.currentPage + 1} / ${remoteDoc.pageCount}",
+                                                fontFamily = JetBrainsMonoFamily,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            )
+                                        }
+                                    } else if (remoteSnap != null) {
+                                        val bmp = snapBmp
+                                        if (bmp != null) {
+                                            Image(
+                                                bitmap = bmp.asImageBitmap(),
+                                                contentDescription = remoteSnap.title,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            CircularProgressIndicator(color = ZiiTeal)
+                                        }
+                                    } else {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.padding(24.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Description,
+                                                contentDescription = null,
+                                                tint = ZiiTeal,
+                                                modifier = Modifier.size(48.dp),
+                                            )
+                                            Text(
+                                                text = localMedia?.title.orEmpty(),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = Color.White,
+                                            )
+                                            Text(
+                                                text = tr(
+                                                    lang,
+                                                    "File ${localMedia?.fileTypeLabel.orEmpty()} siap dicoret-coret bersama.",
+                                                    "${localMedia?.fileTypeLabel.orEmpty()} file ready for annotation.",
+                                                ),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = Color(0xFFCBD5E1),
+                                            )
+                                        }
+                                    }
+
+                                    AnnotationCanvasOverlay(
+                                        strokes = scopedStrokes,
+                                        drawingEnabled = state.annotateOpen,
+                                        tool = state.annotateTool,
+                                        colorHex = state.annotateColorHex,
+                                        localPeerId = state.localPeerId,
+                                        localName = state.displayName.ifBlank { tr(lang, "Anda", "You") },
+                                        onAddStroke = onAddStroke,
+                                        onEraseNear = onEraseStroke,
+                                    )
+                                }
+                            }
+                        }
+
+                        val hasVideoStrip = state.remoteVideoSlots.isNotEmpty() || (state.camOn && hasCameraPermission)
+                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                            val useSideBySide = state.presentationLayout == PresentationLayoutMode.SIDE_BY_SIDE &&
+                                hasVideoStrip &&
+                                maxWidth >= 520.dp
+
+                            if (useSideBySide) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    presentationCard(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    )
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .width(126.dp)
+                                            .fillMaxHeight(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(state.remoteVideoSlots, key = { it.participantIdentity }) { slot ->
+                                            CompactRemoteVideoTile(
+                                                slot = slot,
+                                                room = state.liveKitRoom,
+                                                isPinned = state.pinnedPeerId == slot.participantIdentity,
+                                                onClick = { onTogglePinPeer(slot.participantIdentity) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(94.dp),
+                                            )
+                                        }
+                                        if (state.camOn && hasCameraPermission) {
+                                            item(key = "__local_cam__") {
+                                                CompactLocalPreviewTile(
+                                                    state = state,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(94.dp),
                                                 )
-                                                IconButton(
-                                                    onClick = onNextSlide,
-                                                    enabled = safeIndex < state.meetingSlides.lastIndex,
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                                                        contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
-                                                        tint = if (safeIndex < state.meetingSlides.lastIndex) Color.White else Color.Gray,
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    presentationCard(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    if (hasVideoStrip) {
+                                        LazyRow(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(86.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            items(state.remoteVideoSlots, key = { it.participantIdentity }) { slot ->
+                                                CompactRemoteVideoTile(
+                                                    slot = slot,
+                                                    room = state.liveKitRoom,
+                                                    isPinned = state.pinnedPeerId == slot.participantIdentity,
+                                                    onClick = { onTogglePinPeer(slot.participantIdentity) },
+                                                    modifier = Modifier
+                                                        .width(120.dp)
+                                                        .fillMaxHeight(),
+                                                )
+                                            }
+                                            if (state.camOn && hasCameraPermission) {
+                                                item(key = "__local_cam__") {
+                                                    CompactLocalPreviewTile(
+                                                        state = state,
+                                                        modifier = Modifier
+                                                            .width(120.dp)
+                                                            .fillMaxHeight(),
                                                     )
                                                 }
                                             }
                                         }
                                     }
-                                } else if (remoteRelay != null) {
-                                    val relayBmp = remember(remoteRelay.dataUrl) {
-                                        DocumentRenderer.decodeDataUrlToBitmap(remoteRelay.dataUrl)
-                                    }
-                                    if (relayBmp != null) {
-                                        Image(
-                                            bitmap = relayBmp.asImageBitmap(),
-                                            contentDescription = remoteRelay.senderName,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    } else {
-                                        CircularProgressIndicator(color = ZiiTeal)
-                                    }
-                                } else if (remoteDoc != null) {
-                                    val pageUrl = remember(remoteDoc.id, remoteDoc.currentPage, state.roomCode, state.localPeerId) {
-                                        onBuildRemoteDocPageUrl(remoteDoc)
-                                    }
-                                    AsyncImage(
-                                        model = pageUrl,
-                                        contentDescription = remoteDoc.title,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                    Surface(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .padding(bottom = 12.dp),
-                                        shape = CircleShape,
-                                        color = Color(0xCC0F172A),
-                                    ) {
-                                        Text(
-                                            text = "${remoteDoc.currentPage + 1} / ${remoteDoc.pageCount}",
-                                            fontFamily = JetBrainsMonoFamily,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        )
-                                    }
-                                } else if (remoteSnap != null) {
-                                    val snapBmp = remember(remoteSnap.id, remoteSnap.dataUrl) {
-                                        DocumentRenderer.decodeDataUrlToBitmap(remoteSnap.dataUrl)
-                                    }
-                                    if (snapBmp != null) {
-                                        Image(
-                                            bitmap = snapBmp.asImageBitmap(),
-                                            contentDescription = remoteSnap.title,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    } else {
-                                        CircularProgressIndicator(color = ZiiTeal)
-                                    }
-                                } else {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.padding(24.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Description,
-                                            contentDescription = null,
-                                            tint = ZiiTeal,
-                                            modifier = Modifier.size(48.dp),
-                                        )
-                                        Text(
-                                            text = localMedia?.title.orEmpty(),
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = Color.White,
-                                        )
-                                        Text(
-                                            text = tr(
-                                                lang,
-                                                "File ${localMedia?.fileTypeLabel.orEmpty()} siap dicoret-coret bersama.",
-                                                "${localMedia?.fileTypeLabel.orEmpty()} file ready for annotation.",
-                                            ),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Color(0xFFCBD5E1),
-                                        )
-                                    }
                                 }
-
-                                AnnotationCanvasOverlay(
-                                    strokes = scopedStrokes,
-                                    drawingEnabled = state.annotateOpen,
-                                    tool = state.annotateTool,
-                                    colorHex = state.annotateColorHex,
-                                    localPeerId = state.localPeerId,
-                                    localName = state.displayName.ifBlank { tr(lang, "Anda", "You") },
-                                    onAddStroke = onAddStroke,
-                                    onEraseNear = onEraseStroke,
-                                )
                             }
                         }
                     } else {
@@ -1630,3 +1785,127 @@ private fun ToolChip(
         }
     }
 }
+
+@Composable
+private fun CompactRemoteVideoTile(
+    slot: com.example.network.RemoteVideoSlot,
+    room: io.livekit.android.room.Room?,
+    isPinned: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0F172A))
+            .border(
+                width = if (slot.isSpeaking || isPinned) 2.dp else 1.dp,
+                color = when {
+                    slot.isSpeaking -> ZiiEmerald
+                    isPinned -> ZiiPurple
+                    else -> MaterialTheme.colorScheme.outline
+                },
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick),
+    ) {
+        if (slot.videoPublication?.track != null && !slot.videoPublication.muted && room != null) {
+            VideoTrackView(
+                trackReference = TrackReference(
+                    participant = slot.participant,
+                    publication = slot.videoPublication,
+                    source = if (slot.isScreenShare) Track.Source.SCREEN_SHARE else Track.Source.CAMERA,
+                ),
+                room = room,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = getInitials(slot.displayName),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(4.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = Color(0xBF0F172A),
+        ) {
+            Text(
+                text = slot.displayName,
+                fontSize = 10.sp,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactLocalPreviewTile(
+    state: ZiiYouUiState,
+    modifier: Modifier = Modifier,
+) {
+    val lang = state.lang
+    val lkRoom = state.liveKitRoom
+    val lkLocalPub = state.localVideoPublication
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp)),
+    ) {
+        if (lkRoom != null && lkLocalPub?.track != null && !lkLocalPub.muted) {
+            VideoTrackView(
+                trackReference = TrackReference(
+                    participant = lkRoom.localParticipant,
+                    publication = lkLocalPub,
+                    source = Track.Source.CAMERA,
+                ),
+                room = lkRoom,
+                mirror = state.mirrorSelfView && state.useFrontCamera,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (lkRoom == null) {
+            CameraPreviewSurface(
+                camOn = true,
+                hasPermission = true,
+                useFrontCamera = state.useFrontCamera,
+                mirrorSelfView = state.mirrorSelfView,
+                bgMode = state.bgMode,
+                blurAmount = state.blurAmount,
+                bgPreset = state.selectedBgPreset,
+            )
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = ZiiPurple, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            }
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(4.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = Color(0xBF0F172A),
+        ) {
+            Text(
+                text = tr(lang, "Anda", "You"),
+                fontSize = 10.sp,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+

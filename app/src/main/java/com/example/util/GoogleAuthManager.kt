@@ -58,7 +58,7 @@ suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { continuation 
 
 sealed interface GoogleSignInOutcome {
     data class Success(val result: AuthResult) : GoogleSignInOutcome
-    data object Cancelled : GoogleSignInOutcome
+    data class Cancelled(val detail: String? = null) : GoogleSignInOutcome
     data class Error(val message: String, val cause: Throwable? = null) : GoogleSignInOutcome
 }
 
@@ -191,16 +191,24 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         val credential = credentialManager.getCredential(activity, signInRequest).credential
         if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
             val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
-            val authResult = Firebase.auth
-                .signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
-                .await()
-            return GoogleSignInOutcome.Success(authResult)
+            return exchangeGoogleIdTokenWithFirebase(idToken, lang)
         } else {
             primaryError = tr(lang, "Jenis kredensial Google tidak dikenali.", "Unexpected Google credential type.")
         }
     } catch (e: GetCredentialCancellationException) {
-        Log.w(AUTH_LOG_TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
-        return GoogleSignInOutcome.Cancelled
+        val raw = e.message.orEmpty().trim()
+        Log.w(AUTH_LOG_TAG, "Google Sign-In cancelled or dismissed: $raw", e)
+        if (looksLikeCredentialFailure(raw)) {
+            primaryError = friendlyCancellationOrError(raw, lang)
+        } else {
+            return GoogleSignInOutcome.Cancelled(
+                tr(
+                    lang,
+                    "Dialog Google ditutup atau ditolak${if (raw.isNotBlank()) " ($raw)" else ""}. Jika terjadi setelah memilih akun, cek APK SHA-1 di bawah atau tekan \"Login Google via Browser\".",
+                    "Google dialog closed or rejected${if (raw.isNotBlank()) " ($raw)" else ""}. If this happened after choosing an account, check APK SHA-1 below or tap \"Sign in with Browser\".",
+                ),
+            )
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: GetCredentialException) {
@@ -208,7 +216,7 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         primaryError = friendlyCredentialError(e, lang)
     } catch (e: Exception) {
         Log.e(AUTH_LOG_TAG, "GetSignInWithGoogleOption unexpected failure", e)
-        primaryError = e.localizedMessage
+        primaryError = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "error"}"
     }
 
     // 2. Secondary native attempt: GetGoogleIdOption (non-filtered accounts)
@@ -225,14 +233,23 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         val credential = credentialManager.getCredential(activity, googleIdRequest).credential
         if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
             val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
-            val authResult = Firebase.auth
-                .signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
-                .await()
-            return GoogleSignInOutcome.Success(authResult)
+            return exchangeGoogleIdTokenWithFirebase(idToken, lang)
         }
     } catch (e: GetCredentialCancellationException) {
-        Log.w(AUTH_LOG_TAG, "GoogleIdOption cancelled by user")
-        return GoogleSignInOutcome.Cancelled
+        val raw = e.message.orEmpty().trim()
+        Log.w(AUTH_LOG_TAG, "GoogleIdOption cancelled: $raw")
+        if (!looksLikeCredentialFailure(raw)) {
+            return GoogleSignInOutcome.Cancelled(
+                primaryError ?: tr(
+                    lang,
+                    "Dialog Google ditutup atau ditolak${if (raw.isNotBlank()) " ($raw)" else ""}. Coba tombol \"Login Google via Browser\".",
+                    "Google dialog closed or rejected${if (raw.isNotBlank()) " ($raw)" else ""}. Try \"Sign in with Browser\".",
+                ),
+            )
+        }
+        if (primaryError.isNullOrBlank()) {
+            primaryError = friendlyCancellationOrError(raw, lang)
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: GetCredentialException) {
@@ -242,10 +259,86 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         }
     } catch (e: Exception) {
         Log.w(AUTH_LOG_TAG, "GetGoogleIdOption unexpected failure: ${e.message}")
+        if (primaryError.isNullOrBlank()) {
+            primaryError = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "error"}"
+        }
     }
 
     // 3. Browser / Chrome Custom Tabs Firebase OAuth fallback
     return signInViaFirebaseGoogleOAuth(activity, lang, primaryError)
+}
+
+/**
+ * Direct browser / Chrome Custom Tabs Google Sign-In via Firebase Auth OAuth (`google.com`).
+ * Bypasses Android Credential Manager SHA-1 / Play Services issues while staying 100% real Google Sign-In.
+ */
+suspend fun signInWithGoogleBrowser(context: Context, lang: AppLang): GoogleSignInOutcome {
+    val activity = context.findActivity()
+        ?: return GoogleSignInOutcome.Error(
+            tr(
+                lang,
+                "Tidak dapat membuka browser login tanpa konteks layar.",
+                "Unable to launch browser sign-in without an Activity context.",
+            ),
+        )
+    consumePendingGoogleSignIn()?.let { pending ->
+        return GoogleSignInOutcome.Success(pending)
+    }
+    return signInViaFirebaseGoogleOAuth(activity, lang, primaryError = null)
+}
+
+private suspend fun exchangeGoogleIdTokenWithFirebase(idToken: String, lang: AppLang): GoogleSignInOutcome {
+    return try {
+        val authResult = Firebase.auth
+            .signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+            .await()
+        GoogleSignInOutcome.Success(authResult)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: FirebaseAuthException) {
+        Log.e(AUTH_LOG_TAG, "Firebase signInWithCredential failed [${e.errorCode}]: ${e.message}", e)
+        GoogleSignInOutcome.Error(
+            "Firebase Auth gagal [${e.errorCode}]: ${e.localizedMessage ?: e.message ?: "error"}",
+            cause = e,
+        )
+    } catch (e: Exception) {
+        Log.e(AUTH_LOG_TAG, "Firebase signInWithCredential unexpected failure", e)
+        GoogleSignInOutcome.Error(
+            tr(
+                lang,
+                "Gagal verifikasi akun ke Firebase: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                "Failed to verify Google account with Firebase: ${e.localizedMessage ?: e.javaClass.simpleName}",
+            ),
+            cause = e,
+        )
+    }
+}
+
+private fun looksLikeCredentialFailure(raw: String): Boolean {
+    if (raw.isBlank()) return false
+    val markers = listOf(
+        "28444", "28436", "developer", "sha", "config", "mismatch",
+        "blocked", "reauth", "fail", "denied", "invalid", "unable", "error", "10:", "16:",
+    )
+    return markers.any { raw.contains(it, ignoreCase = true) }
+}
+
+private fun friendlyCancellationOrError(raw: String, lang: AppLang): String {
+    return if (raw.contains("28444", true) || raw.contains("28436", true) ||
+        raw.contains("developer", true) || raw.contains("sha", true) || raw.contains("10:", true)
+    ) {
+        tr(
+            lang,
+            "SHA-1 APK / OAuth Client tidak cocok di Firebase ($raw).",
+            "APK SHA-1 / OAuth Client mismatch in Firebase ($raw).",
+        )
+    } else {
+        tr(
+            lang,
+            "Google Credential Manager gagal ($raw).",
+            "Google Credential Manager failed ($raw).",
+        )
+    }
 }
 
 private suspend fun signInViaFirebaseGoogleOAuth(
@@ -269,8 +362,14 @@ private suspend fun signInViaFirebaseGoogleOAuth(
             msg.contains("cancelled", ignoreCase = true) ||
             (e is FirebaseAuthException && e.errorCode == "ERROR_WEB_CONTEXT_CANCELED")
         ) {
-            Log.w(AUTH_LOG_TAG, "Firebase Google OAuth cancelled by user")
-            return GoogleSignInOutcome.Cancelled
+            Log.w(AUTH_LOG_TAG, "Firebase Google OAuth cancelled by user: $msg")
+            return GoogleSignInOutcome.Cancelled(
+                tr(
+                    lang,
+                    "Login Google via browser dibatalkan${if (msg.isNotBlank()) " ($msg)" else ""}.",
+                    "Browser Google sign-in cancelled${if (msg.isNotBlank()) " ($msg)" else ""}.",
+                ),
+            )
         }
         Log.e(AUTH_LOG_TAG, "Firebase Google OAuth fallback failed", e)
 

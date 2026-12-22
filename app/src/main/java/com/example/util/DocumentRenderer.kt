@@ -524,10 +524,29 @@ object DocumentRenderer {
         quality: Int = 78,
     ): String? = withContext(Dispatchers.IO) {
         runCatching {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-            val bmp = decodeScaledBitmap(bytes, maxDimension) ?: return@runCatching null
+            val boundsOpts = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, boundsOpts)
+            } ?: return@runCatching null
+
+            var sample = 1
+            while (maxOf(boundsOpts.outWidth, boundsOpts.outHeight) / sample > maxDimension) {
+                sample *= 2
+            }
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            val bmp = context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return@runCatching null
+
+            val scaled = scaleBitmapIfNeeded(bmp, maxDimension)
             val out = java.io.ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            if (scaled !== bmp) scaled.recycle()
+            bmp.recycle()
             val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
             "data:image/jpeg;base64,$b64"
         }.getOrNull()
@@ -540,6 +559,7 @@ object DocumentRenderer {
     ): Pair<Float, List<String>> = withContext(Dispatchers.IO) {
         var aspectRatio = 16f / 9f
         val pages = slides.take(maxPages).mapNotNull { slide ->
+            val createdLocally = slide.bitmap == null
             val bmp = slide.bitmap ?: renderTextSlideBitmap(slide)
             if (bmp.width > 0 && bmp.height > 0) {
                 aspectRatio = bmp.width.toFloat() / bmp.height.toFloat()
@@ -547,6 +567,8 @@ object DocumentRenderer {
             val scaled = scaleBitmapIfNeeded(bmp, 1200)
             val out = java.io.ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            if (scaled !== bmp) scaled.recycle()
+            if (createdLocally) bmp.recycle()
             val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
             "data:image/jpeg;base64,$b64"
         }
@@ -634,10 +656,10 @@ object DocumentRenderer {
         return lines
     }
 
-    fun decodeDataUrlToBitmap(dataUrl: String): Bitmap? = runCatching {
+    fun decodeDataUrlToBitmap(dataUrl: String, maxWidth: Int = 1440): Bitmap? = runCatching {
         val base64Part = dataUrl.substringAfter("base64,", "")
-        if (base64Part.isBlank()) return@runCatching null
+        if (base64Part.isBlank() || base64Part.length > 16 * 1024 * 1024) return@runCatching null
         val bytes = android.util.Base64.decode(base64Part, android.util.Base64.DEFAULT)
-        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        decodeScaledBitmap(bytes, maxWidth)
     }.getOrNull()
 }

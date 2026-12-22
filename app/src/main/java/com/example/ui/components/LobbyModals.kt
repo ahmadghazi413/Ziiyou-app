@@ -98,6 +98,7 @@ import com.example.data.DEFAULT_SERVER_URL
 import com.example.model.AppLang
 import com.example.model.LobbyModal
 import com.example.model.MeetingRecord
+import com.example.viewmodel.AUTO_MEDIA_REFRESH_INTERVAL_MS
 import com.example.model.RecordedClip
 import com.example.model.VirtualBgMode
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -162,6 +163,7 @@ fun LobbyModalHost(
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
+    onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
 ) {
     if (state.activeModal == LobbyModal.NONE) return
@@ -283,6 +285,7 @@ fun LobbyModalHost(
                             onCheckUpdate = onCheckUpdate,
                             onOpenUpdateUrl = onOpenUpdateUrl,
                             onSignInWithGoogle = onSignInWithGoogle,
+                            onSignInWithGoogleBrowser = onSignInWithGoogleBrowser,
                             onSignOut = onSignOut,
                             onOpenRecordings = { onOpenModal(LobbyModal.RECORDINGS) },
                             onDone = onDismiss,
@@ -1173,6 +1176,7 @@ private fun AccountModalContent(
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
+    onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
     onOpenRecordings: () -> Unit,
     onDone: () -> Unit,
@@ -1329,6 +1333,70 @@ private fun AccountModalContent(
                         Text(tr(lang, "Masuk dengan Google", "Sign in with Google"))
                     }
                 }
+                OutlinedButton(
+                    onClick = { onSignInWithGoogleBrowser(context) },
+                    enabled = !state.isSigningIn,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("google_sign_in_browser_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ZiiPurple.copy(alpha = 0.5f)),
+                ) {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = tr(lang, "Login Google via Browser", "Sign in with Google (Browser)"),
+                        color = ZiiPurple,
+                    )
+                }
+                if (!sha1.isNullOrBlank()) {
+                    var shaCopied by remember { mutableStateOf(false) }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.testTag("apk_sha1_diagnostic_card"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr(lang, "Diagnostik APK SHA-1", "APK SHA-1 Diagnostic"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = sha1,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("APK SHA-1", sha1))
+                                    shaCopied = true
+                                },
+                                modifier = Modifier.testTag("copy_apk_sha1_button"),
+                            ) {
+                                Icon(
+                                    imageVector = if (shaCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                                    contentDescription = tr(lang, "Salin APK SHA-1", "Copy APK SHA-1"),
+                                    tint = if (shaCopied) ZiiEmerald else ZiiPurple,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             } else {
                 OutlinedButton(
                     onClick = onSignOut,
@@ -1468,144 +1536,157 @@ private fun AccountModalContent(
         }
     }
 
-    // Mobile Device Settings: Background LiveKit & TURN Sync + Manual Refresh
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-    ) {
-        val sync = state.liveKitTurnSync
-        val timeText = remember(sync.lastSyncedAt) {
-            if (sync.lastSyncedAt <= 0L) ""
-            else SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(sync.lastSyncedAt))
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    // Admin-Only Settings: Background LiveKit & TURN Sync (auto-refresh every 2 hours)
+    if (state.isAdmin) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.testTag("admin_livekit_turn_card"),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = tr(lang, "Pengaturan Perangkat Mobile", "Mobile Device Settings"),
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    Text(
-                        text = tr(
-                            lang,
-                            "Sinkronisasi LiveKit SFU & TURN di latar belakang dengan ziiyou.web.id.",
-                            "Background LiveKit SFU & TURN sync aligned with ziiyou.web.id.",
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            val sync = state.liveKitTurnSync
+            val timeText = remember(sync.lastSyncedAt) {
+                if (sync.lastSyncedAt <= 0L) ""
+                else SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(sync.lastSyncedAt))
             }
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            val nextRefreshText = remember(sync.lastSyncedAt) {
+                if (sync.lastSyncedAt <= 0L) ""
+                else SimpleDateFormat("HH:mm", Locale.getDefault()).format(
+                    Date(sync.lastSyncedAt + AUTO_MEDIA_REFRESH_INTERVAL_MS),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "LiveKit SFU",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            text = tr(lang, "Pengaturan Admin — LiveKit & TURN", "Admin Settings — LiveKit & TURN"),
+                            style = MaterialTheme.typography.titleSmall,
                         )
                         Text(
-                            text = if (sync.liveKitReady) tr(lang, "Siap", "Ready") else tr(lang, "Otomatis", "Auto"),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (sync.liveKitReady) ZiiEmerald else ZiiAmber,
-                        )
-                    }
-                    Text(
-                        text = sync.liveKitStatus.ifBlank { tr(lang, "Menunggu sinkronisasi...", "Pending sync...") },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "TURN / ICE",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (sync.turnReady) tr(lang, "Aktif", "Active") else "STUN",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (sync.turnReady) ZiiEmerald else ZiiTealDark,
-                        )
-                    }
-                    Text(
-                        text = buildString {
-                            append(sync.turnStatus.ifBlank { "STUN/TURN" })
-                            if (sync.turnUrl.isNotBlank()) {
-                                append(" · ")
-                                append(sync.turnUrl)
-                            }
-                        },
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (timeText.isNotBlank()) {
-                        Text(
-                            text = tr(lang, "Terakhir disegarkan: $timeText", "Last refreshed: $timeText"),
-                            style = MaterialTheme.typography.labelSmall,
+                            text = tr(
+                                lang,
+                                "Otomatis diperbarui setiap 2 jam di latar belakang (disembunyikan dari peserta rapat).",
+                                "Auto-refreshes silently every 2 hours in the background (hidden from meeting participants).",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-            }
 
-            Button(
-                onClick = onRefreshLiveKitTurn,
-                enabled = !sync.isRefreshing,
-                colors = ButtonDefaults.buttonColors(containerColor = ZiiTealDark),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("refresh_livekit_turn_button"),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                if (sync.isRefreshing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        color = Color.White,
-                        strokeWidth = 2.dp,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(tr(lang, "Menyegarkan LiveKit & TURN...", "Refreshing LiveKit & TURN..."))
-                } else {
-                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(tr(lang, "Refresh LiveKit & TURN", "Refresh LiveKit & TURN"))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "LiveKit SFU",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (sync.liveKitReady) tr(lang, "Siap", "Ready") else tr(lang, "Otomatis", "Auto"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sync.liveKitReady) ZiiEmerald else ZiiAmber,
+                            )
+                        }
+                        Text(
+                            text = sync.liveKitStatus.ifBlank { tr(lang, "Menunggu sinkronisasi...", "Pending sync...") },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "TURN / ICE",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (sync.turnReady) tr(lang, "Aktif", "Active") else "STUN",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sync.turnReady) ZiiEmerald else ZiiTealDark,
+                            )
+                        }
+                        Text(
+                            text = buildString {
+                                append(sync.turnStatus.ifBlank { "STUN/TURN" })
+                                if (sync.turnUrl.isNotBlank()) {
+                                    append(" · ")
+                                    append(sync.turnUrl)
+                                }
+                            },
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (timeText.isNotBlank()) {
+                            Text(
+                                text = tr(
+                                    lang,
+                                    "Terakhir refresh: $timeText · Berikutnya otomatis: $nextRefreshText",
+                                    "Last refreshed: $timeText · Next auto-refresh: $nextRefreshText",
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = onRefreshLiveKitTurn,
+                    enabled = !sync.isRefreshing,
+                    colors = ButtonDefaults.buttonColors(containerColor = ZiiTealDark),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("refresh_livekit_turn_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (sync.isRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr(lang, "Menyegarkan LiveKit & TURN...", "Refreshing LiveKit & TURN..."))
+                    } else {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr(lang, "Refresh Sekarang (Admin)", "Refresh Now (Admin)"))
+                    }
                 }
             }
         }

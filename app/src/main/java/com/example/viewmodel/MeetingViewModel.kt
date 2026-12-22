@@ -52,6 +52,7 @@ import com.example.util.combineRoomWithPrefix
 import com.example.util.formatInviteMessage
 import com.example.util.generateRoomCode
 import com.example.util.generateRoomSuffix
+import com.example.util.signInWithGoogleBrowser
 import com.example.util.signInWithGoogleCredential
 import com.example.util.signOutGoogleAndFirebase
 import com.example.util.tr
@@ -76,6 +77,9 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+const val ADMIN_EMAIL = "ahmadghazi413@gmail.com"
+const val AUTO_MEDIA_REFRESH_INTERVAL_MS = 2L * 60L * 60L * 1000L // 2 hours (matches ziiyou.web.id)
 
 data class ZiiYouUiState(
     val darkTheme: Boolean = false,
@@ -158,6 +162,9 @@ data class ZiiYouUiState(
     val isLocalHost: Boolean
         get() = hostPeerId.isNullOrBlank() || hostPeerId == localPeerId
 
+    val isAdmin: Boolean
+        get() = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+
     val activeAnnotationScopeKey: String
         get() = when {
             sharedMedia?.serverDocId != null -> "doc:${sharedMedia.serverDocId}:$currentSlideIndex"
@@ -203,6 +210,7 @@ class MeetingViewModel @JvmOverloads constructor(
     private var meetingsSyncJob: Job? = null
     private var notesSyncJob: Job? = null
     private var serverConnectJob: Job? = null
+    private var autoMediaRefreshJob: Job? = null
     private var observedUid: String? = null
     private var domainTransitionCache: String? = null
     private var textToSpeech: TextToSpeech? = null
@@ -258,7 +266,18 @@ class MeetingViewModel @JvmOverloads constructor(
             }
             domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
             refreshLiveKitAndTurn(manual = false)
+            startAutoMediaRefreshLoop()
             checkForUpdates(silent = true)
+        }
+    }
+
+    private fun startAutoMediaRefreshLoop() {
+        autoMediaRefreshJob?.cancel()
+        autoMediaRefreshJob = viewModelScope.launch {
+            while (true) {
+                delay(AUTO_MEDIA_REFRESH_INTERVAL_MS)
+                refreshLiveKitAndTurn(manual = false)
+            }
         }
     }
 
@@ -576,7 +595,11 @@ class MeetingViewModel @JvmOverloads constructor(
                 firebaseIdToken = idToken,
                 domainTransitionHost = domainTransitionCache,
             )
-            if (_uiState.value.joined) {
+            val currentState = _uiState.value
+            val needsReconnect = manual ||
+                currentState.connectionMode == ServerConnectionMode.OFFLINE ||
+                currentState.connectionMode == ServerConnectionMode.ERROR
+            if (currentState.joined && needsReconnect) {
                 connectCurrentRoomToServer()
             }
             if (manual) {
@@ -697,6 +720,7 @@ class MeetingViewModel @JvmOverloads constructor(
 
     fun shareImage(uri: Uri, label: String) {
         val state = _uiState.value
+        val hadDoc = state.sharedMedia?.serverDocId != null || state.sharedMedia?.documentUri != null
         val item = SharedMediaItem(
             senderId = state.localPeerId,
             senderName = state.displayName.ifBlank { tr(state.lang, "Anda", "You") },
@@ -713,9 +737,12 @@ class MeetingViewModel @JvmOverloads constructor(
                 isUploadingDocument = false,
                 shareDialogOpen = false,
                 strokes = emptyList(),
+                remoteDocument = if (it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
+                remoteSnapshot = if (it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
             )
         }
         if (state.joined) {
+            if (hadDoc) networkClient.sendDocumentClear()
             networkClient.updateLocalState(screenSharing = true)
             viewModelScope.launch {
                 val dataUrl = DocumentRenderer.encodeImageUriToDataUrl(getApplication(), uri)
@@ -725,16 +752,28 @@ class MeetingViewModel @JvmOverloads constructor(
                         dataUrl = dataUrl,
                         title = label,
                     )
+                    showToast(tr(state.lang, "Gambar dibagikan ke ruang rapat", "Image shared to meeting room"))
+                } else {
+                    showToast(
+                        tr(
+                            state.lang,
+                            "Gambar dibuka lokal, namun gagal dikirim ke peserta lain.",
+                            "Image opened locally, but failed to send to other participants.",
+                        ),
+                    )
                 }
             }
+        } else {
+            showToast(tr(state.lang, "Gambar siap ditampilkan & dicoret-coret", "Image ready to display & annotate"))
         }
-        showToast(tr(state.lang, "Gambar dibagikan ke ruang rapat", "Image shared to meeting room"))
     }
 
     fun shareDocument(uri: Uri, displayName: String, fileType: String) {
         val app = getApplication<Application>()
         val state = _uiState.value
         val lang = state.lang
+        val hadImage = state.sharedMedia?.imageUri != null
+        val hadDoc = state.sharedMedia?.serverDocId != null || state.sharedMedia?.documentUri != null
         _uiState.update {
             it.copy(
                 shareDialogOpen = false,
@@ -743,9 +782,15 @@ class MeetingViewModel @JvmOverloads constructor(
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 strokes = emptyList(),
+                remoteSnapshot = if (it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
+                remoteDocument = if (it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
             )
         }
         viewModelScope.launch {
+            if (state.joined) {
+                if (hadImage) networkClient.sendSnapshotClear()
+                if (hadDoc) networkClient.sendDocumentClear()
+            }
             val cached = DocumentRenderer.copyDocumentToCache(app, uri, displayName)
             if (cached == null) {
                 _uiState.update { it.copy(isLoadingDocument = false) }
@@ -754,6 +799,18 @@ class MeetingViewModel @JvmOverloads constructor(
                         lang,
                         "Gagal membaca file \"$displayName\". Pastikan file tersedia offline di perangkat.",
                         "Unable to read \"$displayName\". Make sure the file is stored locally.",
+                    ),
+                )
+                return@launch
+            }
+            if (cached.length() > 25L * 1024L * 1024L) {
+                runCatching { cached.delete() }
+                _uiState.update { it.copy(isLoadingDocument = false) }
+                showToast(
+                    tr(
+                        lang,
+                        "Ukuran file \"$displayName\" melebihi batas 25 MB.",
+                        "File \"$displayName\" exceeds the 25 MB limit.",
                     ),
                 )
                 return@launch
@@ -1273,12 +1330,15 @@ class MeetingViewModel @JvmOverloads constructor(
     }
 
     fun undoLastStroke() {
-        val lastId = _uiState.value.strokes.lastOrNull()?.id ?: return
-        _uiState.update { state ->
-            if (state.strokes.isEmpty()) state else state.copy(strokes = state.strokes.dropLast(1))
+        val state = _uiState.value
+        val activeScope = state.activeAnnotationScopeKey
+        val target = state.strokes.lastOrNull { it.scopeKey == activeScope || it.scopeKey == "shared" }
+            ?: return
+        _uiState.update { current ->
+            current.copy(strokes = current.strokes.filterNot { it.id == target.id })
         }
-        if (_uiState.value.joined) {
-            networkClient.sendRemoveStroke(lastId)
+        if (state.joined) {
+            networkClient.sendRemoveStroke(target.id)
         }
     }
 
@@ -1672,8 +1732,64 @@ class MeetingViewModel @JvmOverloads constructor(
                             ),
                         )
                     }
-                    GoogleSignInOutcome.Cancelled -> {
-                        _uiState.update { it.copy(isSigningIn = false) }
+                    is GoogleSignInOutcome.Cancelled -> {
+                        _uiState.update {
+                            it.copy(
+                                isSigningIn = false,
+                                authError = outcome.detail,
+                            )
+                        }
+                        if (!outcome.detail.isNullOrBlank()) {
+                            showToast(tr(lang, "Login Google tidak selesai — cek pesan di profil.", "Google sign-in didn't finish — see Profile."))
+                        }
+                    }
+                    is GoogleSignInOutcome.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isSigningIn = false,
+                                authError = outcome.message,
+                            )
+                        }
+                        showToast(outcome.message)
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isSigningIn = false) }
+                throw e
+            }
+        }
+    }
+
+    fun signInWithGoogleBrowser(context: Context) {
+        if (_uiState.value.isSigningIn) return
+        viewModelScope.launch {
+            val lang = _uiState.value.lang
+            _uiState.update { it.copy(isSigningIn = true, authError = null) }
+            try {
+                when (val outcome = signInWithGoogleBrowser(context, lang)) {
+                    is GoogleSignInOutcome.Success -> {
+                        val user = outcome.result.user
+                        val name = user?.displayName?.takeIf { it.isNotBlank() } ?: _uiState.value.displayName
+                        _uiState.update {
+                            it.copy(
+                                currentUser = user,
+                                displayName = name,
+                                isSigningIn = false,
+                                authError = null,
+                            )
+                        }
+                        if (name.isNotBlank()) {
+                            storage.setDisplayName(name)
+                        }
+                        showToast(tr(lang, "Berhasil masuk dengan Google!", "Signed in with Google successfully!"))
+                    }
+                    is GoogleSignInOutcome.Cancelled -> {
+                        _uiState.update {
+                            it.copy(
+                                isSigningIn = false,
+                                authError = outcome.detail,
+                            )
+                        }
                     }
                     is GoogleSignInOutcome.Error -> {
                         _uiState.update {
@@ -1713,6 +1829,8 @@ class MeetingViewModel @JvmOverloads constructor(
         super.onCleared()
         firebaseAuth.removeAuthStateListener(authStateListener)
         stopCloudListeners()
+        autoMediaRefreshJob?.cancel()
+        autoMediaRefreshJob = null
         serverConnectJob?.cancel()
         networkClient.disconnect()
         recorder.release()
