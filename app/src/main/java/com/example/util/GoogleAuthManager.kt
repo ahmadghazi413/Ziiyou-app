@@ -3,6 +3,8 @@ package com.example.util
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -20,8 +22,11 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
 import com.google.firebase.auth.AuthResult
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
 import com.google.firebase.auth.auth
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -65,11 +70,37 @@ private fun resolveWebClientId(context: Context): String? {
 }
 
 /**
+ * Returns the SHA-1 fingerprint of the APK currently running on this device so users/admins
+ * can verify Firebase OAuth setup when building from GitHub Actions.
+ */
+fun getAppSigningSha1(context: Context): String? {
+    return runCatching {
+        val pm = context.packageManager
+        val pkg = context.packageName
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+            info.signingInfo?.apkContentsSigners ?: emptyArray()
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures ?: emptyArray()
+        }
+        val certBytes = signatures.firstOrNull()?.toByteArray() ?: return null
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { "%02X".format(it) }
+    }.getOrNull()
+}
+
+/**
  * Silent startup auto sign-in using a single GetGoogleIdOption per request.
- * Returns true if the user was signed in silently, false otherwise.
+ * Also completes any pending OAuth redirect flow if Activity was recreated.
  */
 suspend fun attemptSilentGoogleSignIn(context: Context): Boolean {
     if (Firebase.auth.currentUser != null) return true
+    runCatching {
+        val pending = Firebase.auth.pendingAuthResult?.await()
+        if (pending?.user != null) return true
+    }
+
     val activity = context.findActivity() ?: return false
     val clientId = resolveWebClientId(context) ?: return false
     val credentialManager = CredentialManager.create(activity)
@@ -101,8 +132,9 @@ suspend fun attemptSilentGoogleSignIn(context: Context): Boolean {
 }
 
 /**
- * Interactive Google Sign-In using Jetpack Credential Manager with exactly one
- * GetSignInWithGoogleOption per GetCredentialRequest.
+ * Interactive Google Sign-In using Jetpack Credential Manager (`GetSignInWithGoogleOption`),
+ * with automatic fallback to Firebase Auth OAuth (`google.com`) when Credential Manager
+ * fails due to APK SHA-1 mismatch (e.g. GitHub Actions debug keystore) or missing device credentials.
  */
 suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleSignInOutcome {
     val activity = context.findActivity()
@@ -115,13 +147,10 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         )
 
     val clientId = resolveWebClientId(context)
-        ?: return GoogleSignInOutcome.Error(
-            tr(
-                lang,
-                "Konfigurasi Google Sign-In belum lengkap (default_web_client_id tidak ditemukan).",
-                "Google Sign-In configuration missing (default_web_client_id not found).",
-            ),
-        )
+    if (clientId == null) {
+        // Even if default_web_client_id is absent, try Firebase Auth web OAuth flow first
+        return signInViaFirebaseGoogleOAuth(activity, lang, primaryError = null)
+    }
 
     val credentialManager = CredentialManager.create(activity)
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -138,12 +167,10 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
                 .await()
             GoogleSignInOutcome.Success(authResult)
         } else {
-            GoogleSignInOutcome.Error(
-                tr(
-                    lang,
-                    "Jenis kredensial Google tidak dikenali.",
-                    "Unexpected credential type returned by Google.",
-                ),
+            signInViaFirebaseGoogleOAuth(
+                activity,
+                lang,
+                primaryError = tr(lang, "Jenis kredensial Google tidak dikenali.", "Unexpected Google credential type."),
             )
         }
     } catch (e: GetCredentialCancellationException) {
@@ -153,27 +180,73 @@ suspend fun signInWithGoogleCredential(context: Context, lang: AppLang): GoogleS
         // Rethrow so LeftCompositionCancellationException on unmount never logs as failure
         throw e
     } catch (e: NoCredentialException) {
-        Log.w(AUTH_LOG_TAG, "No Google credentials available: ${e.message}", e)
-        GoogleSignInOutcome.Error(
-            tr(
+        Log.w(AUTH_LOG_TAG, "No Google credential from CredentialManager; falling back to Firebase OAuth: ${e.message}")
+        signInViaFirebaseGoogleOAuth(
+            activity,
+            lang,
+            primaryError = tr(
                 lang,
-                "Tidak ada akun Google yang tersedia di perangkat ini. Tambahkan akun Google di Pengaturan perangkat.",
-                "No Google account is available on this device. Please add a Google account in device Settings.",
+                "Tidak ada kredensial Google One-Tap di perangkat.",
+                "No Google One-Tap credentials on device.",
             ),
-            cause = e,
         )
     } catch (e: GetCredentialException) {
-        Log.e(AUTH_LOG_TAG, "Credential Manager error: ${e.type} - ${e.message}", e)
-        GoogleSignInOutcome.Error(
-            friendlyCredentialError(e, lang),
-            cause = e,
+        Log.w(AUTH_LOG_TAG, "Credential Manager error (${e.type}); falling back to Firebase OAuth: ${e.message}")
+        signInViaFirebaseGoogleOAuth(
+            activity,
+            lang,
+            primaryError = friendlyCredentialError(e, lang),
         )
     } catch (e: Exception) {
-        Log.e(AUTH_LOG_TAG, "Google Sign-In failed", e)
-        GoogleSignInOutcome.Error(
-            e.localizedMessage ?: tr(lang, "Gagal masuk dengan Google.", "Google Sign-In failed."),
-            cause = e,
+        Log.e(AUTH_LOG_TAG, "Google Sign-In primary step failed", e)
+        signInViaFirebaseGoogleOAuth(
+            activity,
+            lang,
+            primaryError = e.localizedMessage,
         )
+    }
+}
+
+private suspend fun signInViaFirebaseGoogleOAuth(
+    activity: Activity,
+    lang: AppLang,
+    primaryError: String?,
+): GoogleSignInOutcome {
+    return try {
+        val provider = OAuthProvider.newBuilder("google.com")
+            .addCustomParameter("prompt", "select_account")
+            .build()
+        val result = Firebase.auth
+            .startActivityForSignInWithProvider(activity, provider)
+            .await()
+        GoogleSignInOutcome.Success(result)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        val msg = e.message.orEmpty()
+        if (msg.contains("canceled", ignoreCase = true) || msg.contains("cancelled", ignoreCase = true)) {
+            Log.w(AUTH_LOG_TAG, "Firebase Google OAuth cancelled by user")
+            return GoogleSignInOutcome.Cancelled
+        }
+        Log.e(AUTH_LOG_TAG, "Firebase Google OAuth fallback failed", e)
+        val detail = when {
+            e is FirebaseAuthException && (e.errorCode == "ERROR_OPERATION_NOT_ALLOWED" || msg.contains("OPERATION_NOT_ALLOWED", true)) -> tr(
+                lang,
+                "Provider Google Sign-In belum aktif di Firebase Authentication.",
+                "Google Sign-In provider is not enabled in Firebase Authentication.",
+            )
+            msg.contains("network", ignoreCase = true) -> tr(
+                lang,
+                "Tidak ada koneksi internet. Periksa jaringan lalu coba lagi.",
+                "No internet connection. Check your network and try again.",
+            )
+            else -> primaryError ?: e.localizedMessage ?: tr(
+                lang,
+                "Gagal masuk dengan Google. Pastikan koneksi internet aktif & aplikasi memiliki SHA-1 terdaftar di Firebase.",
+                "Google Sign-In failed. Ensure internet is active and APK SHA-1 is registered in Firebase.",
+            )
+        }
+        GoogleSignInOutcome.Error(detail, cause = e)
     }
 }
 
@@ -185,10 +258,10 @@ private fun friendlyCredentialError(e: GetCredentialException, lang: AppLang): S
             "Tidak ada koneksi internet. Periksa jaringan lalu coba lagi.",
             "No internet connection. Check your network and try again.",
         )
-        msg.contains("developer", ignoreCase = true) || msg.contains("10:", ignoreCase = true) -> tr(
+        msg.contains("developer", ignoreCase = true) || msg.contains("10:", ignoreCase = true) || msg.contains("28436") -> tr(
             lang,
-            "Konfigurasi sertifikat Google Sign-In tidak cocok. Coba lagi nanti.",
-            "Google Sign-In configuration mismatch. Please try again later.",
+            "Sertifikat SHA-1 APK berbeda dengan konfigurasi Firebase.",
+            "APK SHA-1 certificate does not match Firebase configuration.",
         )
         else -> e.localizedMessage ?: tr(
             lang,

@@ -33,16 +33,21 @@ import androidx.compose.material.icons.outlined.Cameraswitch
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material.icons.outlined.Visibility
@@ -86,10 +91,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.BuildConfig
 import com.example.R
+import com.example.data.DEFAULT_SERVER_URL
+import com.example.data.FALLBACK_CLOUD_RUN_SERVER_URL
 import com.example.model.AppLang
 import com.example.model.LobbyModal
 import com.example.model.MeetingRecord
+import com.example.model.RecordedClip
 import com.example.model.VirtualBgMode
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ZiiAmber
@@ -112,6 +121,7 @@ import com.example.util.formatDuration
 import com.example.util.formatRemainingRetention
 import com.example.util.formatScheduleRange
 import com.example.util.generateRoomSuffix
+import com.example.util.getAppSigningSha1
 import com.example.util.getInitials
 import com.example.util.tr
 import com.example.viewmodel.ZiiYouUiState
@@ -144,7 +154,13 @@ fun LobbyModalHost(
     onScheduleMeeting: (title: String, suffix: String, password: String, startAt: Long, endAt: Long?) -> MeetingRecord,
     onShareMeeting: (MeetingRecord) -> Unit,
     onDeleteRecording: (String) -> Unit,
+    onDownloadRecording: (RecordedClip) -> Unit,
+    onShareRecording: (RecordedClip) -> Unit,
+    onOpenRecording: (RecordedClip) -> Unit,
     onToggleRecordingWatermark: (String) -> Unit,
+    onServerUrlChange: (String) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -263,6 +279,9 @@ fun LobbyModalHost(
                         LobbyModal.LOGIN -> AccountModalContent(
                             state = state,
                             onNameChange = onNameChange,
+                            onServerUrlChange = onServerUrlChange,
+                            onCheckUpdate = onCheckUpdate,
+                            onOpenUpdateUrl = onOpenUpdateUrl,
                             onSignInWithGoogle = onSignInWithGoogle,
                             onSignOut = onSignOut,
                             onOpenRecordings = { onOpenModal(LobbyModal.RECORDINGS) },
@@ -270,6 +289,9 @@ fun LobbyModalHost(
                         )
                         LobbyModal.RECORDINGS -> RecordingsModalContent(
                             state = state,
+                            onDownload = onDownloadRecording,
+                            onShare = onShareRecording,
+                            onOpen = onOpenRecording,
                             onDelete = onDeleteRecording,
                             onToggleWatermark = onToggleRecordingWatermark,
                         )
@@ -1147,6 +1169,9 @@ private fun ScheduleMeetingContent(
 private fun AccountModalContent(
     state: ZiiYouUiState,
     onNameChange: (String) -> Unit,
+    onServerUrlChange: (String) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onOpenUpdateUrl: () -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignOut: () -> Unit,
     onOpenRecordings: () -> Unit,
@@ -1155,6 +1180,8 @@ private fun AccountModalContent(
     val lang = state.lang
     val context = LocalContext.current
     val user = state.currentUser
+    val sha1 = remember(context) { getAppSigningSha1(context) }
+    var serverDraft by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1234,25 +1261,37 @@ private fun AccountModalContent(
                     color = ZiiRed.copy(alpha = 0.08f),
                     border = BorderStroke(1.dp, ZiiRed.copy(alpha = 0.35f)),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ErrorOutline,
-                            contentDescription = null,
-                            tint = ZiiRed,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = errorMsg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ZiiRed,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ErrorOutline,
+                                contentDescription = null,
+                                tint = ZiiRed,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = errorMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ZiiRed,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (!sha1.isNullOrBlank()) {
+                            Text(
+                                text = "APK SHA-1: $sha1",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
@@ -1334,6 +1373,206 @@ private fun AccountModalContent(
         }
     }
 
+    // Server Rapat Sync Card (so Android joins the exact same server as Web)
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Outlined.Dns, contentDescription = null, tint = ZiiTealDark, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr(lang, "Server Rapat (Sinkron Web)", "Meeting Server (Web Sync)"),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = tr(
+                            lang,
+                            "Samakan URL server ini dengan alamat web agar masuk ke server yang sama.",
+                            "Match this URL with the web app URL so both join the same server.",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    onClick = {
+                        serverDraft = DEFAULT_SERVER_URL
+                        onServerUrlChange(DEFAULT_SERVER_URL)
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (state.serverUrl == DEFAULT_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, if (state.serverUrl == DEFAULT_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.outline),
+                ) {
+                    Text(
+                        text = "ziiyou.com",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.serverUrl == DEFAULT_SERVER_URL) Color.White else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+                Surface(
+                    onClick = {
+                        serverDraft = FALLBACK_CLOUD_RUN_SERVER_URL
+                        onServerUrlChange(FALLBACK_CLOUD_RUN_SERVER_URL)
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) ZiiTeal else MaterialTheme.colorScheme.outline),
+                ) {
+                    Text(
+                        text = "Cloud Run",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.serverUrl == FALLBACK_CLOUD_RUN_SERVER_URL) Color.White else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = serverDraft,
+                onValueChange = { serverDraft = it },
+                label = { Text(tr(lang, "URL Server Web", "Web Server URL")) },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiTealDark),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("server_url_input"),
+            )
+            OutlinedButton(
+                onClick = { onServerUrlChange(serverDraft) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("save_server_url_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(tr(lang, "Terapkan URL Server", "Apply Server URL"))
+            }
+        }
+    }
+
+    // In-App Software Update Card
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr(lang, "Pembaruan Aplikasi", "Software Update"),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = "${tr(lang, "Versi terpasang", "Installed")}: v${BuildConfig.VERSION_NAME}",
+                        fontFamily = JetBrainsMonoFamily,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (state.updateInfo?.hasUpdate == true) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ZiiEmerald.copy(alpha = 0.16f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "v${state.updateInfo.latestVersion}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ZiiEmerald,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            state.updateInfo?.let { info ->
+                val statusMsg = when {
+                    info.hasUpdate -> tr(
+                        lang,
+                        "Pembaruan v${info.latestVersion} tersedia (${info.sourceLabel}${if (info.fileSize.isNotBlank()) " · ${info.fileSize}" else ""}).",
+                        "Update v${info.latestVersion} available (${info.sourceLabel}).",
+                    )
+                    info.error != null -> info.error
+                    else -> tr(
+                        lang,
+                        "Anda sudah menggunakan versi terbaru (v${info.latestVersion}).",
+                        "You are on the latest version (v${info.latestVersion}).",
+                    )
+                }
+                Text(
+                    text = statusMsg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (info.hasUpdate) ZiiEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onCheckUpdate,
+                    enabled = !state.isCheckingUpdate,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("check_update_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (state.isCheckingUpdate) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Mengecek...", "Checking..."))
+                    } else {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Cek Update", "Check Update"))
+                    }
+                }
+                if (state.updateInfo?.hasUpdate == true) {
+                    Button(
+                        onClick = onOpenUpdateUrl,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZiiEmerald),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("download_update_button"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Unduh APK", "Get Update"))
+                    }
+                }
+            }
+        }
+    }
+
     // Recordings card inside account modal
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1411,6 +1650,9 @@ private fun AccountModalContent(
 @Composable
 private fun RecordingsModalContent(
     state: ZiiYouUiState,
+    onDownload: (RecordedClip) -> Unit,
+    onShare: (RecordedClip) -> Unit,
+    onOpen: (RecordedClip) -> Unit,
     onDelete: (String) -> Unit,
     onToggleWatermark: (String) -> Unit,
 ) {
@@ -1431,8 +1673,8 @@ private fun RecordingsModalContent(
             Text(
                 text = tr(
                     lang,
-                    "Rekaman rapat disimpan sementara selama 24 jam (batas otomatis 30 menit).",
-                    "Meeting recordings are stored temporarily for 24 hours (30-minute auto cutoff).",
+                    "Rekaman rapat disimpan sementara selama 24 jam. Tekan Unduh untuk menyimpannya permanen ke folder Downloads/ZiiYou.",
+                    "Meeting recordings are stored temporarily for 24 hours. Tap Download to save permanently to Downloads/ZiiYou.",
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1491,13 +1733,15 @@ private fun RecordingsModalContent(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = clip.roomCode,
+                                text = clip.filename,
                                 fontFamily = JetBrainsMonoFamily,
                                 fontWeight = FontWeight.SemiBold,
                                 style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${formatDuration(clip.durationSec)} · ${formatBytes(clip.sizeBytes)}",
+                                text = "${clip.roomCode} · ${formatDuration(clip.durationSec)} · ${formatBytes(clip.sizeBytes)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1534,14 +1778,47 @@ private fun RecordingsModalContent(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
-                        OutlinedButton(
-                            onClick = { onDelete(clip.id) },
-                            border = BorderStroke(1.dp, ZiiRed.copy(alpha = 0.4f)),
+                        IconButton(onClick = { onDelete(clip.id) }) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = tr(lang, "Hapus", "Delete"),
+                                tint = ZiiRed,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = { onDownload(clip) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ZiiEmerald),
                             shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("download_recording_button"),
                         ) {
-                            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = ZiiRed, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(tr(lang, "Hapus", "Delete"), color = ZiiRed, style = MaterialTheme.typography.labelMedium)
+                            Text(tr(lang, "Unduh", "Download"), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpen(clip) },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(48.dp),
+                        ) {
+                            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(tr(lang, "Buka", "Play"), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { onShare(clip) },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(48.dp),
+                        ) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         }
                     }
                 }

@@ -154,6 +154,7 @@ data class RecordedClip(
     val id: String = UUID.randomUUID().toString(),
     val roomCode: String,
     val filename: String,
+    val localFilePath: String = "",
     val durationSec: Int,
     val createdAt: Long = System.currentTimeMillis(),
     val expiresAt: Long = System.currentTimeMillis() + 24L * 60L * 60L * 1000L,
@@ -171,6 +172,26 @@ data class SharedMediaItem(
     val documentUri: String? = null,
     val fileTypeLabel: String = "IMG",
     val updatedAt: Long = System.currentTimeMillis(),
+)
+
+enum class ServerConnectionMode {
+    OFFLINE,
+    CONNECTING,
+    LIVEKIT,
+    WEBSOCKET,
+    ERROR,
+}
+
+data class AppUpdateInfo(
+    val currentVersion: String = "1.0.0",
+    val latestVersion: String = "1.0.0",
+    val downloadUrl: String = "",
+    val fileSize: String = "",
+    val releaseNotes: String = "",
+    val sourceLabel: String = "",
+    val hasUpdate: Boolean = false,
+    val checkedAt: Long = 0L,
+    val error: String? = null,
 )
 
 data class LocalAccount(

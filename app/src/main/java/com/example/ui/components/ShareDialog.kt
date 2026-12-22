@@ -164,21 +164,29 @@ fun ShareDialog(
                     ShareChoiceCard(
                         icon = Icons.Outlined.Description,
                         accent = ZiiPurple,
-                        title = tr(lang, "File Materi (PDF / Office)", "Document File (PDF / Office)"),
+                        title = tr(lang, "File Materi (PDF / PPT / Office)", "Document File (PDF / PPT / Office)"),
                         subtitle = tr(
                             lang,
-                            "Bagikan slide PDF, DOCX, PPTX, atau XLSX",
-                            "Share PDF, DOCX, PPTX, or XLSX files",
+                            "Bagikan slide PPTX, PDF, DOCX, atau XLSX",
+                            "Share PPTX slides, PDF, DOCX, or XLSX files",
                         ),
                         testTag = "share_document_card",
                         onClick = {
                             documentPicker.launch(
                                 arrayOf(
                                     "application/pdf",
-                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                    "application/vnd.ms-powerpoint",
                                     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+                                    "application/vnd.openxmlformats-officedocument.presentationml.template",
+                                    "application/msword",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                    "application/vnd.ms-excel",
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     "text/csv",
+                                    "text/plain",
+                                    "application/zip",
+                                    "application/octet-stream",
                                 ),
                             )
                         },

@@ -393,6 +393,72 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    suspend fun findMeetingByRoomCode(roomCode: String): MeetingRecord? {
+        val user = auth.currentUser ?: return null
+        if (!user.isEmailVerified) return null
+        val cleanCode = sanitizeRoomCodeForRules(roomCode)
+        val path = "meetings"
+        return try {
+            val snapshot = db.collection(path)
+                .whereEqualTo("roomCode", cleanCode)
+                .limit(10)
+                .get()
+                .await()
+            snapshot.documents
+                .mapNotNull { docToMeetingRecord(it) }
+                .sortedByDescending { it.updatedAt }
+                .firstOrNull { it.status != MeetingStatus.ENDED }
+                ?: snapshot.documents
+                    .mapNotNull { docToMeetingRecord(it) }
+                    .maxByOrNull { it.updatedAt }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            null
+        }
+    }
+
+    suspend fun getDomainTransitionHost(): String? {
+        val path = "appSettings/domainTransition"
+        return try {
+            val doc = db.collection("appSettings").document("domainTransition").get().await()
+            if (!doc.exists()) return null
+            val enabled = doc.getBoolean("enabled") ?: true
+            if (!enabled) return null
+            doc.getString("newDomain")?.trim()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            null
+        }
+    }
+
+    suspend fun getAppDownloadsConfig(): com.example.model.AppUpdateInfo? {
+        val path = "appSettings/appDownloads"
+        return try {
+            val doc = db.collection("appSettings").document("appDownloads").get().await()
+            if (!doc.exists()) return null
+            val enabled = doc.getBoolean("enabled") ?: true
+            val androidUrl = doc.getString("androidUrl")?.trim().orEmpty()
+            val androidVersion = doc.getString("androidVersion")?.trim().orEmpty()
+            val androidFileSize = doc.getString("androidFileSize")?.trim().orEmpty()
+            if (!enabled || (androidUrl.isBlank() && androidVersion.isBlank())) return null
+            com.example.model.AppUpdateInfo(
+                latestVersion = androidVersion.ifBlank { "1.0.0" },
+                downloadUrl = androidUrl,
+                fileSize = androidFileSize,
+                sourceLabel = "Firestore Cloud",
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            null
+        }
+    }
+
     private fun docToMeetingRecord(doc: DocumentSnapshot): MeetingRecord? {
         val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
         val roomCode = data["roomCode"] as? String ?: return null

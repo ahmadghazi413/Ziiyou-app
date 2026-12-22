@@ -112,6 +112,7 @@ private fun ZiiYouApp(
                         viewModel.shareInviteIntent(context, meeting)
                     },
                     onClearAutoStoppedNotice = viewModel::clearAutoStoppedNotice,
+                    onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
                 )
 
                 LobbyModalHost(
@@ -140,7 +141,13 @@ private fun ZiiYouApp(
                         viewModel.shareInviteIntent(context, meeting)
                     },
                     onDeleteRecording = viewModel::deleteRecording,
+                    onDownloadRecording = { clip -> viewModel.downloadRecording(context, clip) },
+                    onShareRecording = { clip -> viewModel.shareRecording(context, clip) },
+                    onOpenRecording = { clip -> viewModel.openRecording(context, clip) },
                     onToggleRecordingWatermark = viewModel::toggleRecordingWatermark,
+                    onServerUrlChange = viewModel::updateServerUrl,
+                    onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
+                    onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
                     onSignInWithGoogle = viewModel::signInWithGoogle,
                     onSignOut = { viewModel.signOut(context) },
                 )
@@ -158,6 +165,9 @@ private fun ZiiYouApp(
                     onOpenBgDialog = viewModel::openBgDialog,
                     onOpenShareDialog = viewModel::openShareDialog,
                     onStopSharing = viewModel::stopSharing,
+                    onPrevSlide = viewModel::prevSlide,
+                    onNextSlide = viewModel::nextSlide,
+                    onReconnectServer = viewModel::reconnectToServer,
                     onToggleRecording = viewModel::toggleRecording,
                     onToggleSideTab = viewModel::toggleSideTab,
                     onToggleInfoPopover = viewModel::toggleInfoPopover,
@@ -185,6 +195,9 @@ private fun ZiiYouApp(
                     onSendMessage = viewModel::sendChatMessage,
                     onAddNote = viewModel::addNote,
                     onDeleteNote = viewModel::deleteNote,
+                    onDownloadRecording = { clip -> viewModel.downloadRecording(context, clip) },
+                    onShareRecording = { clip -> viewModel.shareRecording(context, clip) },
+                    onOpenRecording = { clip -> viewModel.openRecording(context, clip) },
                     onDeleteRecording = viewModel::deleteRecording,
                 )
             }

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
@@ -113,6 +114,7 @@ fun PreJoinLobbyScreen(
     onDeleteSavedMeeting: (String) -> Unit,
     onShareSavedMeeting: (MeetingRecord) -> Unit,
     onClearAutoStoppedNotice: () -> Unit,
+    onOpenUpdateUrl: () -> Unit,
 ) {
     val lang = state.lang
     var now by remember { mutableStateOf(Date()) }
@@ -277,6 +279,49 @@ fun PreJoinLobbyScreen(
                         .widthIn(max = 600.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
+                    // In-app update available banner
+                    if (state.updateInfo?.hasUpdate == true) {
+                        Surface(
+                            onClick = onOpenUpdateUrl,
+                            shape = RoundedCornerShape(14.dp),
+                            color = ZiiTealSoft,
+                            border = BorderStroke(1.dp, ZiiTeal.copy(alpha = 0.45f)),
+                            modifier = Modifier.testTag("lobby_update_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = ZiiTealDark, modifier = Modifier.size(20.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tr(
+                                            lang,
+                                            "Update tersedia: v${state.updateInfo.latestVersion}",
+                                            "Update available: v${state.updateInfo.latestVersion}",
+                                        ),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color(0xFF0F172A),
+                                    )
+                                    Text(
+                                        text = tr(lang, "Ketuk untuk mengunduh APK terbaru", "Tap to download the latest APK"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ZiiTealDark,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                    contentDescription = null,
+                                    tint = ZiiTealDark,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
                     // Auto-stopped notice banner
                     state.autoStoppedNotice?.let { notice ->
                         Surface(

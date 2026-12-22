@@ -21,6 +21,7 @@ data class PersistedAppPrefs(
     val darkTheme: Boolean = false,
     val lang: AppLang = AppLang.ID,
     val displayName: String = "",
+    val serverUrl: String = DEFAULT_SERVER_URL,
     val mirrorSelfView: Boolean = true,
     val bgMirror: Boolean = false,
     val savedMeetings: List<MeetingRecord> = emptyList(),
@@ -28,11 +29,15 @@ data class PersistedAppPrefs(
     val recordings: List<RecordedClip> = emptyList(),
 )
 
+const val DEFAULT_SERVER_URL = "https://ziiyou.com"
+const val FALLBACK_CLOUD_RUN_SERVER_URL = "https://ais-pre-b74xf3anuirx7ijuo6hmbk-125735184603.asia-southeast1.run.app"
+
 class LocalStorage(private val context: Context) {
     private object Keys {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val LANG = stringPreferencesKey("lang")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
+        val SERVER_URL = stringPreferencesKey("server_url")
         val MIRROR_SELF = booleanPreferencesKey("mirror_self_view")
         val BG_MIRROR = booleanPreferencesKey("bg_mirror")
         val MEETINGS_JSON = stringPreferencesKey("meetings_json")
@@ -46,6 +51,7 @@ class LocalStorage(private val context: Context) {
             darkTheme = prefs[Keys.DARK_THEME] ?: false,
             lang = if (prefs[Keys.LANG] == "en") AppLang.EN else AppLang.ID,
             displayName = prefs[Keys.DISPLAY_NAME] ?: "",
+            serverUrl = prefs[Keys.SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL,
             mirrorSelfView = prefs[Keys.MIRROR_SELF] ?: true,
             bgMirror = prefs[Keys.BG_MIRROR] ?: false,
             savedMeetings = decodeMeetings(prefs[Keys.MEETINGS_JSON]),
@@ -64,6 +70,10 @@ class LocalStorage(private val context: Context) {
 
     suspend fun setDisplayName(name: String) {
         context.ziiYouDataStore.edit { it[Keys.DISPLAY_NAME] = name.take(40) }
+    }
+
+    suspend fun setServerUrl(url: String) {
+        context.ziiYouDataStore.edit { it[Keys.SERVER_URL] = url.trim().take(200) }
     }
 
     suspend fun setMirrorSelfView(mirror: Boolean) {
@@ -187,6 +197,7 @@ class LocalStorage(private val context: Context) {
                     put("id", r.id)
                     put("roomCode", r.roomCode)
                     put("filename", r.filename)
+                    put("localFilePath", r.localFilePath)
                     put("durationSec", r.durationSec)
                     put("createdAt", r.createdAt)
                     put("expiresAt", r.expiresAt)
@@ -210,7 +221,8 @@ class LocalStorage(private val context: Context) {
                         RecordedClip(
                             id = o.optString("id"),
                             roomCode = o.optString("roomCode"),
-                            filename = o.optString("filename", "ziiyou-recording.mp4"),
+                            filename = o.optString("filename", "ziiyou-recording.m4a"),
+                            localFilePath = o.optString("localFilePath", ""),
                             durationSec = o.optInt("durationSec", 0),
                             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                             expiresAt = o.optLong("expiresAt", System.currentTimeMillis()),

@@ -26,10 +26,12 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
@@ -63,6 +65,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.RecordedClip
 import com.example.model.SidePanelTab
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ZiiAmber
@@ -91,6 +94,9 @@ fun MeetingSideSheet(
     onSendMessage: (String) -> Unit,
     onAddNote: (String) -> Unit,
     onDeleteNote: (String) -> Unit,
+    onDownloadRecording: (RecordedClip) -> Unit,
+    onShareRecording: (RecordedClip) -> Unit,
+    onOpenRecording: (RecordedClip) -> Unit,
     onDeleteRecording: (String) -> Unit,
 ) {
     if (state.sideTab == SidePanelTab.NONE) return
@@ -487,33 +493,74 @@ fun MeetingSideSheet(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = clip.roomCode,
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            style = MaterialTheme.typography.labelLarge,
-                                        )
-                                        Text(
-                                            text = "${formatDuration(clip.durationSec)} · ${formatBytes(clip.sizeBytes)} · ${formatRemainingRetention(clip.expiresAt, now, lang)}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = clip.filename,
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${formatDuration(clip.durationSec)} · ${formatBytes(clip.sizeBytes)} · ${formatRemainingRetention(clip.expiresAt, now, lang)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        IconButton(onClick = { onDeleteRecording(clip.id) }) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = tr(lang, "Hapus rekaman", "Delete recording"),
+                                                tint = ZiiRed,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
                                     }
-                                    IconButton(onClick = { onDeleteRecording(clip.id) }) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.DeleteOutline,
-                                            contentDescription = tr(lang, "Hapus rekaman", "Delete recording"),
-                                            tint = ZiiRed,
-                                            modifier = Modifier.size(18.dp),
-                                        )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Button(
+                                            onClick = { onDownloadRecording(clip) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = ZiiEmerald),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("sheet_download_recording_button"),
+                                        ) {
+                                            Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(tr(lang, "Unduh", "Download"), style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        IconButton(onClick = { onOpenRecording(clip) }) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.PlayArrow,
+                                                contentDescription = tr(lang, "Putar", "Play"),
+                                                tint = ZiiPurple,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        IconButton(onClick = { onShareRecording(clip) }) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Share,
+                                                contentDescription = tr(lang, "Bagikan", "Share"),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -85,4 +85,9 @@ dependencies {
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services.auth)
     implementation(libs.googleid)
+
+    // Networking & real-time WebRTC / LiveKit server sync
+    implementation(libs.okhttp)
+    implementation(libs.livekit.android)
+    implementation(libs.livekit.android.compose)
 }

@@ -26,8 +26,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -41,6 +46,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.FiberManualRecord
 import androidx.compose.material.icons.outlined.Group
@@ -50,13 +56,16 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.PresentToAll
 import androidx.compose.material.icons.outlined.RadioButtonChecked
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +83,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -86,6 +96,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.AnnotationStroke
 import com.example.model.AnnotationTool
+import com.example.model.ServerConnectionMode
 import com.example.model.SidePanelTab
 import com.example.model.VirtualBgMode
 import com.example.ui.components.AnnotationCanvasOverlay
@@ -105,6 +116,9 @@ import com.example.util.formatDuration
 import com.example.util.getInitials
 import com.example.util.tr
 import com.example.viewmodel.ZiiYouUiState
+import io.livekit.android.compose.types.TrackReference
+import io.livekit.android.compose.ui.VideoTrackView
+import io.livekit.android.room.track.Track
 
 private val ANNOTATION_COLORS = listOf(
     0xFFEF4444L,
@@ -128,6 +142,9 @@ fun MeetingRoomScreen(
     onOpenBgDialog: () -> Unit,
     onOpenShareDialog: () -> Unit,
     onStopSharing: () -> Unit,
+    onPrevSlide: () -> Unit,
+    onNextSlide: () -> Unit,
+    onReconnectServer: () -> Unit,
     onToggleRecording: () -> Unit,
     onToggleSideTab: (SidePanelTab) -> Unit,
     onToggleInfoPopover: () -> Unit,
@@ -223,6 +240,26 @@ fun MeetingRoomScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                val (connLabel, connColor) = when (state.connectionMode) {
+                                    ServerConnectionMode.LIVEKIT -> "LiveKit" to ZiiEmerald
+                                    ServerConnectionMode.WEBSOCKET -> "WS" to ZiiTeal
+                                    ServerConnectionMode.CONNECTING -> "..." to ZiiAmber
+                                    ServerConnectionMode.ERROR, ServerConnectionMode.OFFLINE -> tr(lang, "Lokal", "Local") to ZiiAmber
+                                }
+                                Surface(
+                                    onClick = onToggleInfoPopover,
+                                    shape = CircleShape,
+                                    color = connColor.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, connColor.copy(alpha = 0.45f)),
+                                ) {
+                                    Text(
+                                        text = connLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = connColor,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
                                 if (state.isRecording) {
                                     Surface(
                                         shape = CircleShape,
@@ -308,6 +345,49 @@ fun MeetingRoomScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ZiiAmber,
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Dns, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(15.dp))
+                                    Column {
+                                        Text(
+                                            text = "Server: ${state.activeServerHost.ifBlank { state.serverUrl }}",
+                                            fontFamily = JetBrainsMonoFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = when (state.connectionMode) {
+                                                ServerConnectionMode.LIVEKIT -> tr(lang, "Terhubung ke LiveKit SFU (sinkron web)", "Connected to LiveKit SFU (web synced)")
+                                                ServerConnectionMode.WEBSOCKET -> tr(lang, "Terhubung via WebSocket (sinkron web)", "Connected via WebSocket (web synced)")
+                                                ServerConnectionMode.CONNECTING -> tr(lang, "Menghubungkan ke server...", "Connecting to server...")
+                                                ServerConnectionMode.ERROR -> state.connectionDetail.ifBlank {
+                                                    tr(lang, "Server belum merespons. Cek URL server di Profil.", "Server unreachable. Check server URL in Profile.")
+                                                }
+                                                ServerConnectionMode.OFFLINE -> tr(lang, "Mode lokal", "Local mode")
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = onReconnectServer) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = tr(lang, "Hubungkan ulang", "Reconnect"),
+                                        tint = ZiiPurple,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                             Button(
                                 onClick = onCopyInvite,
@@ -491,6 +571,112 @@ fun MeetingRoomScreen(
                                         contentScale = ContentScale.Fit,
                                         modifier = Modifier.fillMaxSize(),
                                     )
+                                } else if (state.isLoadingDocument) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.padding(24.dp),
+                                    ) {
+                                        CircularProgressIndicator(color = ZiiTeal)
+                                        Text(
+                                            text = tr(lang, "Membuka materi ${media.title}...", "Loading ${media.title}..."),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White,
+                                        )
+                                    }
+                                } else if (state.meetingSlides.isNotEmpty()) {
+                                    val safeIndex = state.currentSlideIndex.coerceIn(0, state.meetingSlides.lastIndex)
+                                    val slide = state.meetingSlides[safeIndex]
+                                    if (slide.bitmap != null) {
+                                        Image(
+                                            bitmap = slide.bitmap.asImageBitmap(),
+                                            contentDescription = slide.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        LazyColumn(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(if (slide.isWarning) Color(0xFF1E1B2E) else Color(0xFFF8FAFC))
+                                                .padding(horizontal = 20.dp, vertical = 20.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            item {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (slide.isWarning) Icons.Outlined.WarningAmber else Icons.Outlined.Description,
+                                                        contentDescription = null,
+                                                        tint = if (slide.isWarning) ZiiAmber else ZiiPurple,
+                                                        modifier = Modifier.size(22.dp),
+                                                    )
+                                                    Text(
+                                                        text = slide.title,
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (slide.isWarning) Color.White else Color(0xFF0F172A),
+                                                    )
+                                                }
+                                                Spacer(Modifier.height(6.dp))
+                                                HorizontalDivider(
+                                                    color = if (slide.isWarning) Color.White.copy(alpha = 0.2f) else Color(0xFFCBD5E1),
+                                                )
+                                            }
+                                            items(slide.bodyLines) { line ->
+                                                Text(
+                                                    text = "• $line",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = if (slide.isWarning) Color(0xFFE2E8F0) else Color(0xFF1E293B),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (state.meetingSlides.size > 1) {
+                                        Surface(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .padding(bottom = 12.dp),
+                                            shape = CircleShape,
+                                            color = Color(0xCC0F172A),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier.padding(horizontal = 6.dp),
+                                            ) {
+                                                IconButton(
+                                                    onClick = onPrevSlide,
+                                                    enabled = safeIndex > 0,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
+                                                        contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
+                                                        tint = if (safeIndex > 0) Color.White else Color.Gray,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "${safeIndex + 1} / ${state.meetingSlides.size}",
+                                                    fontFamily = JetBrainsMonoFamily,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color.White,
+                                                )
+                                                IconButton(
+                                                    onClick = onNextSlide,
+                                                    enabled = safeIndex < state.meetingSlides.lastIndex,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                                        contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
+                                                        tint = if (safeIndex < state.meetingSlides.lastIndex) Color.White else Color.Gray,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -533,167 +719,262 @@ fun MeetingRoomScreen(
                             }
                         }
                     } else {
-                        // Primary Video Tile matching web VideoTile.tsx
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(
-                                    if (state.camOn && hasCameraPermission) {
-                                        Color.Black
-                                    } else {
-                                        MaterialTheme.colorScheme.surface
-                                    },
-                                )
-                                .border(
-                                    width = if (isSpeaking) 2.5.dp else 1.dp,
-                                    color = if (isSpeaking) ZiiEmerald else MaterialTheme.colorScheme.outline,
-                                    shape = RoundedCornerShape(16.dp),
-                                ),
+                        // Video Stage (supports both remote LiveKit participants + local preview)
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (state.camOn && hasCameraPermission) {
-                                CameraPreviewSurface(
-                                    camOn = true,
-                                    hasPermission = true,
-                                    useFrontCamera = state.useFrontCamera,
-                                    mirrorSelfView = state.mirrorSelfView,
-                                    bgMode = state.bgMode,
-                                    blurAmount = state.blurAmount,
-                                    bgPreset = state.selectedBgPreset,
-                                )
-                            } else {
+                            if (state.remoteVideoSlots.isNotEmpty()) {
+                                val primarySlot = state.remoteVideoSlots.first()
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            Brush.linearGradient(
-                                                if (state.darkTheme) {
-                                                    listOf(Color(0xFF18181B), Color(0xFF09090B), Color(0xFF27272A))
-                                                } else {
-                                                    listOf(Color.White, Color(0xFFF8FAFC), Color(0xFFF5F3FF))
-                                                },
-                                            ),
+                                        .weight(1.3f)
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0xFF0F172A))
+                                        .border(
+                                            width = if (primarySlot.isSpeaking) 2.5.dp else 1.dp,
+                                            color = if (primarySlot.isSpeaking) ZiiEmerald else MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(16.dp),
                                         ),
-                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
+                                    if (primarySlot.videoPublication?.track != null && !primarySlot.videoPublication.muted && state.liveKitRoom != null) {
+                                        VideoTrackView(
+                                            trackReference = TrackReference(
+                                                participant = primarySlot.participant,
+                                                publication = primarySlot.videoPublication,
+                                                source = if (primarySlot.isScreenShare) Track.Source.SCREEN_SHARE else Track.Source.CAMERA,
+                                            ),
+                                            room = state.liveKitRoom,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
                                         Box(
-                                            modifier = Modifier
-                                                .size(96.dp)
-                                                .clip(RoundedCornerShape(24.dp))
-                                                .background(
-                                                    Brush.linearGradient(
-                                                        listOf(ZiiBlueStart, ZiiPurple, ZiiTeal),
-                                                    ),
-                                                ),
+                                            modifier = Modifier.fillMaxSize(),
                                             contentAlignment = Alignment.Center,
                                         ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(72.dp)
+                                                    .clip(RoundedCornerShape(20.dp))
+                                                    .background(Brush.linearGradient(listOf(ZiiBlueStart, ZiiPurple, ZiiTeal))),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = getInitials(primarySlot.displayName),
+                                                    fontSize = 26.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(10.dp),
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xBF0F172A),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            if (!primarySlot.micOn) {
+                                                Icon(Icons.Outlined.MicOff, contentDescription = null, tint = ZiiRedBright, modifier = Modifier.size(13.dp))
+                                            }
                                             Text(
-                                                text = getInitials(state.displayName.ifBlank { tr(lang, "Anda", "You") }),
-                                                fontSize = 32.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                text = primarySlot.displayName,
+                                                style = MaterialTheme.typography.labelMedium,
                                                 color = Color.White,
                                             )
                                         }
-                                        if (!hasCameraPermission || !hasMicPermission) {
-                                            Button(
-                                                onClick = onRequestPermissions,
-                                                colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
-                                                shape = RoundedCornerShape(10.dp),
+                                    }
+                                }
+                            }
+
+                            // Primary Local Video Tile
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(
+                                        if (state.camOn && hasCameraPermission) {
+                                            Color.Black
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                    )
+                                    .border(
+                                        width = if (isSpeaking) 2.5.dp else 1.dp,
+                                        color = if (isSpeaking) ZiiEmerald else MaterialTheme.colorScheme.outline,
+                                        shape = RoundedCornerShape(16.dp),
+                                    ),
+                            ) {
+                                val lkRoom = state.liveKitRoom
+                                val lkLocalPub = state.localVideoPublication
+                                if (state.camOn && hasCameraPermission) {
+                                    if (lkRoom != null && lkLocalPub?.track != null && !lkLocalPub.muted) {
+                                        VideoTrackView(
+                                            trackReference = TrackReference(
+                                                participant = lkRoom.localParticipant,
+                                                publication = lkLocalPub,
+                                                source = Track.Source.CAMERA,
+                                            ),
+                                            room = lkRoom,
+                                            mirror = state.mirrorSelfView && state.useFrontCamera,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else if (lkRoom == null) {
+                                        CameraPreviewSurface(
+                                            camOn = true,
+                                            hasPermission = true,
+                                            useFrontCamera = state.useFrontCamera,
+                                            mirrorSelfView = state.mirrorSelfView,
+                                            bgMode = state.bgMode,
+                                            blurAmount = state.blurAmount,
+                                            bgPreset = state.selectedBgPreset,
+                                        )
+                                    } else {
+                                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(color = ZiiPurple)
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(
+                                                Brush.linearGradient(
+                                                    if (state.darkTheme) {
+                                                        listOf(Color(0xFF18181B), Color(0xFF09090B), Color(0xFF27272A))
+                                                    } else {
+                                                        listOf(Color.White, Color(0xFFF8FAFC), Color(0xFFF5F3FF))
+                                                    },
+                                                ),
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(96.dp)
+                                                    .clip(RoundedCornerShape(24.dp))
+                                                    .background(
+                                                        Brush.linearGradient(
+                                                            listOf(ZiiBlueStart, ZiiPurple, ZiiTeal),
+                                                        ),
+                                                    ),
+                                                contentAlignment = Alignment.Center,
                                             ) {
-                                                Text(tr(lang, "Izinkan Kamera & Mikrofon", "Allow Camera & Mic"))
+                                                Text(
+                                                    text = getInitials(state.displayName.ifBlank { tr(lang, "Anda", "You") }),
+                                                    fontSize = 32.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                )
+                                            }
+                                            if (!hasCameraPermission || !hasMicPermission) {
+                                                Button(
+                                                    onClick = onRequestPermissions,
+                                                    colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                ) {
+                                                    Text(tr(lang, "Izinkan Kamera & Mikrofon", "Allow Camera & Mic"))
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            // Top-left Raise Hand badge
-                            if (state.handRaised) {
+                                // Top-left Raise Hand badge
+                                if (state.handRaised) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(12.dp),
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = ZiiAmber,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.BackHand, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                            Text(
+                                                text = tr(lang, "Angkat Tangan", "Hand Raised"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color.White,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Top-right Flip Camera button
+                                if (state.camOn && hasCameraPermission) {
+                                    Surface(
+                                        onClick = onSwitchCamera,
+                                        shape = CircleShape,
+                                        color = Color(0x990F172A),
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(12.dp)
+                                            .testTag("room_switch_camera_button"),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.size(48.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Cameraswitch,
+                                                contentDescription = stringResource(R.string.cd_switch_camera),
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Bottom-left Name tag with inline mute & signal bars
                                 Surface(
                                     modifier = Modifier
-                                        .align(Alignment.TopStart)
+                                        .align(Alignment.BottomStart)
                                         .padding(12.dp),
                                     shape = RoundedCornerShape(8.dp),
-                                    color = ZiiAmber,
+                                    color = Color(0xBF0F172A),
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Icon(Icons.Outlined.BackHand, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                        if (!state.micOn) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.MicOff,
+                                                contentDescription = null,
+                                                tint = ZiiRedBright,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
                                         Text(
-                                            text = tr(lang, "Angkat Tangan", "Hand Raised"),
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = "${state.displayName.ifBlank { tr(lang, "Anda", "You") }}${tr(lang, " (Anda)", " (You)")}",
+                                            style = MaterialTheme.typography.labelMedium,
                                             color = Color.White,
                                         )
-                                    }
-                                }
-                            }
-
-                            // Top-right Flip Camera button
-                            if (state.camOn && hasCameraPermission) {
-                                Surface(
-                                    onClick = onSwitchCamera,
-                                    shape = CircleShape,
-                                    color = Color(0x990F172A),
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(12.dp)
-                                        .testTag("room_switch_camera_button"),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.size(48.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Cameraswitch,
-                                            contentDescription = stringResource(R.string.cd_switch_camera),
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Bottom-left Name tag with inline mute & signal bars
-                            Surface(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(12.dp),
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color(0xBF0F172A),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (!state.micOn) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.MicOff,
-                                            contentDescription = null,
-                                            tint = ZiiRedBright,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                    }
-                                    Text(
-                                        text = "${state.displayName.ifBlank { tr(lang, "Anda", "You") }}${tr(lang, " (Anda)", " (You)")}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = Color.White,
-                                    )
-                                    // Crisp 3-bar signal strength indicator
-                                    Row(
-                                        verticalAlignment = Alignment.Bottom,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Box(Modifier.width(3.dp).height(5.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
-                                        Box(Modifier.width(3.dp).height(8.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
-                                        Box(Modifier.width(3.dp).height(11.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
+                                        Row(
+                                            verticalAlignment = Alignment.Bottom,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Box(Modifier.width(3.dp).height(5.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
+                                            Box(Modifier.width(3.dp).height(8.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
+                                            Box(Modifier.width(3.dp).height(11.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
+                                        }
                                     }
                                 }
                             }

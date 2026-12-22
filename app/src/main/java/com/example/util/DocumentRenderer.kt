@@ -1,0 +1,519 @@
+package com.example.util
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import com.example.model.AppLang
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.zip.ZipInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+
+data class RenderedSlide(
+    val pageNumber: Int,
+    val title: String = "",
+    val bodyLines: List<String> = emptyList(),
+    val bitmap: Bitmap? = null,
+    val isWarning: Boolean = false,
+)
+
+object DocumentRenderer {
+
+    suspend fun copyDocumentToCache(
+        context: Context,
+        uri: Uri,
+        rawDisplayName: String,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val cacheFolder = File(context.cacheDir, "shared_docs").apply { mkdirs() }
+            // Keep cache tidy (max ~15 recent files)
+            cacheFolder.listFiles()
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(15)
+                ?.forEach { runCatching { it.delete() } }
+
+            val safeName = rawDisplayName
+                .replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
+                .trim()
+                .ifBlank { "materi_${System.currentTimeMillis()}" }
+                .take(80)
+            val target = File(cacheFolder, "${System.currentTimeMillis()}_$safeName")
+
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            } ?: return@runCatching null
+
+            if (target.length() == 0L) {
+                target.delete()
+                return@runCatching null
+            }
+            target
+        }.getOrNull()
+    }
+
+    suspend fun loadPresentationSlides(
+        context: Context,
+        documentPathOrUri: String,
+        title: String,
+        fileTypeLabel: String,
+        lang: AppLang,
+    ): List<RenderedSlide> = withContext(Dispatchers.IO) {
+        val localFile = resolveLocalFile(context, documentPathOrUri, title)
+            ?: return@withContext listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(
+                        tr(
+                            lang,
+                            "Tidak dapat membaca file dari penyimpanan perangkat. Coba pilih ulang file.",
+                            "Unable to read file from device storage. Please pick the file again.",
+                        ),
+                    ),
+                    isWarning = true,
+                ),
+            )
+
+        val ext = title.substringAfterLast('.', fileTypeLabel)
+            .lowercase(Locale.ROOT)
+            .trim()
+
+        return@withContext when {
+            ext == "pdf" || isPdfFile(localFile) -> renderPdf(localFile, title, lang)
+            ext == "pptx" || ext == "ppsx" || ext == "potx" -> renderPptx(localFile, title, lang)
+            ext == "ppt" -> handleLegacyPpt(localFile, title, lang)
+            ext == "docx" -> renderDocx(localFile, title, lang)
+            ext == "xlsx" -> renderXlsx(localFile, title, lang)
+            ext in listOf("txt", "csv", "md", "json", "log") -> renderPlainText(localFile, title)
+            isZipArchive(localFile) -> {
+                // Unknown extension but OOXML zip container (some Android file managers strip .pptx extension)
+                val pptxAttempt = renderPptx(localFile, title, lang)
+                if (pptxAttempt.any { !it.isWarning }) pptxAttempt else renderDocx(localFile, title, lang)
+            }
+            else -> listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(
+                        tr(
+                            lang,
+                            "Format .$ext berhasil dimuat dan siap dicoret-coret bersama.",
+                            ".$ext file loaded and ready for live annotation.",
+                        ),
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun resolveLocalFile(context: Context, pathOrUri: String, fallbackName: String): File? {
+        if (pathOrUri.startsWith("/")) {
+            val f = File(pathOrUri)
+            if (f.exists() && f.length() > 0L) return f
+        }
+        val uri = Uri.parse(pathOrUri)
+        if (uri.scheme == "file" && uri.path != null) {
+            val f = File(uri.path!!)
+            if (f.exists() && f.length() > 0L) return f
+        }
+        if (uri.scheme == "content") {
+            return runCatching {
+                val cacheFolder = File(context.cacheDir, "shared_docs").apply { mkdirs() }
+                val target = File(cacheFolder, "tmp_${System.currentTimeMillis()}_${fallbackName.take(40)}")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(target).use { output -> input.copyTo(output) }
+                }
+                if (target.exists() && target.length() > 0L) target else null
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun isPdfFile(file: File): Boolean = runCatching {
+        FileInputStream(file).use {
+            val buf = ByteArray(4)
+            it.read(buf) == 4 && String(buf, Charsets.US_ASCII) == "%PDF"
+        }
+    }.getOrDefault(false)
+
+    private fun isZipArchive(file: File): Boolean = runCatching {
+        FileInputStream(file).use {
+            val buf = ByteArray(2)
+            it.read(buf) == 2 && buf[0] == 0x50.toByte() && buf[1] == 0x4B.toByte()
+        }
+    }.getOrDefault(false)
+
+    private fun isLegacyOle2File(file: File): Boolean = runCatching {
+        FileInputStream(file).use {
+            val buf = ByteArray(4)
+            it.read(buf) == 4 &&
+                buf[0] == 0xD0.toByte() &&
+                buf[1] == 0xCF.toByte() &&
+                buf[2] == 0x11.toByte() &&
+                buf[3] == 0xE0.toByte()
+        }
+    }.getOrDefault(false)
+
+    private fun renderPdf(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        return runCatching {
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    val total = renderer.pageCount.coerceAtMost(40)
+                    if (total == 0) {
+                        return@runCatching listOf(
+                            RenderedSlide(
+                                pageNumber = 1,
+                                title = title,
+                                bodyLines = listOf(tr(lang, "PDF tidak memiliki halaman.", "PDF has no pages.")),
+                                isWarning = true,
+                            ),
+                        )
+                    }
+                    (0 until total).map { index ->
+                        renderer.openPage(index).use { page ->
+                            val maxWidth = 1280
+                            val ratio = if (page.width > 0) page.height.toFloat() / page.width.toFloat() else 0.75f
+                            val targetW = maxWidth
+                            val targetH = (targetW * ratio).toInt().coerceIn(320, 1920)
+                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            Canvas(bmp).drawColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            RenderedSlide(
+                                pageNumber = index + 1,
+                                title = "$title · ${index + 1}/$total",
+                                bitmap = bmp,
+                            )
+                        }
+                    }
+                }
+            }
+        }.getOrElse { err ->
+            listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(
+                        tr(
+                            lang,
+                            "Gagal merender PDF: ${err.localizedMessage ?: "Format rusak"}",
+                            "Failed to render PDF: ${err.localizedMessage ?: "Corrupted file"}",
+                        ),
+                    ),
+                    isWarning = true,
+                ),
+            )
+        }
+    }
+
+    private fun renderPptx(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        return runCatching {
+            val slideXmlEntries = mutableMapOf<Int, ByteArray>()
+            val mediaBitmaps = mutableListOf<Bitmap>()
+
+            ZipInputStream(FileInputStream(file)).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    val name = entry.name
+                    val slideMatch = Regex("^ppt/slides/slide(\\d+)\\.xml$").matchEntire(name)
+                    if (slideMatch != null) {
+                        val num = slideMatch.groupValues[1].toIntOrNull() ?: 0
+                        slideXmlEntries[num] = zip.readBytes()
+                    } else if (
+                        name.startsWith("ppt/media/") &&
+                        (name.endsWith(".png", true) || name.endsWith(".jpg", true) || name.endsWith(".jpeg", true)) &&
+                        mediaBitmaps.size < 12
+                    ) {
+                        val bytes = zip.readBytes()
+                        if (bytes.size <= 4 * 1024 * 1024) {
+                            decodeScaledBitmap(bytes, 1024)?.let { mediaBitmaps.add(it) }
+                        }
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+
+            if (slideXmlEntries.isEmpty()) {
+                return@runCatching listOf(
+                    RenderedSlide(
+                        pageNumber = 1,
+                        title = title,
+                        bodyLines = listOf(
+                            tr(
+                                lang,
+                                "Slide PPTX tidak ditemukan di dalam arsip file ini.",
+                                "No PPTX slides were found inside this file.",
+                            ),
+                        ),
+                        isWarning = true,
+                    ),
+                )
+            }
+
+            val ordered = slideXmlEntries.entries.sortedBy { it.key }
+            ordered.mapIndexed { idx, (_, xmlBytes) ->
+                val paragraphs = extractXmlParagraphs(xmlBytes, textTag = "t", paragraphTag = "p")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                val slideTitle = paragraphs.firstOrNull()
+                    ?: "${tr(lang, "Slide", "Slide")} ${idx + 1}"
+                val body = if (paragraphs.size > 1) paragraphs.drop(1) else emptyList()
+                val fallbackImg = if (body.isEmpty() && idx < mediaBitmaps.size) mediaBitmaps[idx] else null
+                RenderedSlide(
+                    pageNumber = idx + 1,
+                    title = slideTitle,
+                    bodyLines = if (body.isEmpty() && fallbackImg == null) {
+                        listOf(tr(lang, "(Slide gambar / tanpa teks)", "(Visual slide / no text)"))
+                    } else {
+                        body
+                    },
+                    bitmap = fallbackImg,
+                )
+            }
+        }.getOrElse { err ->
+            listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(
+                        tr(
+                            lang,
+                            "Gagal membaca PPTX: ${err.localizedMessage ?: "File tidak valid"}",
+                            "Failed to read PPTX: ${err.localizedMessage ?: "Invalid file"}",
+                        ),
+                    ),
+                    isWarning = true,
+                ),
+            )
+        }
+    }
+
+    private fun handleLegacyPpt(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        if (isZipArchive(file)) {
+            return renderPptx(file, title, lang)
+        }
+        val isOle = isLegacyOle2File(file)
+        return listOf(
+            RenderedSlide(
+                pageNumber = 1,
+                title = title,
+                bodyLines = listOf(
+                    if (isOle) {
+                        tr(
+                            lang,
+                            "File ini menggunakan format PowerPoint lama (.ppt biner 97-2003). Simpan ulang sebagai .pptx atau export ke .pdf agar seluruh slide dapat dirender otomatis.",
+                            "This file uses the legacy binary .ppt (97-2003) format. Re-save as .pptx or export to .pdf to render every slide natively.",
+                        )
+                    } else {
+                        tr(
+                            lang,
+                            "Format presentasi tidak dikenali. Gunakan file .pptx atau .pdf.",
+                            "Unrecognized presentation format. Please use .pptx or .pdf.",
+                        )
+                    },
+                ),
+                isWarning = true,
+            ),
+        )
+    }
+
+    private fun renderDocx(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        return runCatching {
+            var docXml: ByteArray? = null
+            ZipInputStream(FileInputStream(file)).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (entry.name == "word/document.xml") {
+                        docXml = zip.readBytes()
+                        break
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+            val bytes = docXml ?: return@runCatching listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(tr(lang, "Isi dokumen DOCX kosong.", "DOCX document content is empty.")),
+                    isWarning = true,
+                ),
+            )
+            val paragraphs = extractXmlParagraphs(bytes, textTag = "t", paragraphTag = "p")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (paragraphs.isEmpty()) {
+                return@runCatching listOf(
+                    RenderedSlide(
+                        pageNumber = 1,
+                        title = title,
+                        bodyLines = listOf(tr(lang, "Dokumen tidak memiliki paragraf teks.", "Document contains no text paragraphs.")),
+                    ),
+                )
+            }
+            paragraphs.chunked(9).mapIndexed { index, chunk ->
+                RenderedSlide(
+                    pageNumber = index + 1,
+                    title = "$title · Hal ${index + 1}",
+                    bodyLines = chunk,
+                )
+            }
+        }.getOrElse {
+            listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(tr(lang, "Gagal membaca file DOCX.", "Failed to read DOCX file.")),
+                    isWarning = true,
+                ),
+            )
+        }
+    }
+
+    private fun renderXlsx(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        return runCatching {
+            var sharedStringsBytes: ByteArray? = null
+            val sheetEntries = mutableListOf<Pair<String, ByteArray>>()
+            ZipInputStream(FileInputStream(file)).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (entry.name == "xl/sharedStrings.xml") {
+                        sharedStringsBytes = zip.readBytes()
+                    } else if (entry.name.startsWith("xl/worksheets/sheet") && entry.name.endsWith(".xml")) {
+                        sheetEntries.add(entry.name to zip.readBytes())
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+            val sharedStrings = sharedStringsBytes?.let {
+                extractXmlParagraphs(it, textTag = "t", paragraphTag = "si")
+            } ?: emptyList()
+
+            if (sharedStrings.isNotEmpty()) {
+                sharedStrings.filter { it.isNotBlank() }.chunked(12).mapIndexed { idx, lines ->
+                    RenderedSlide(
+                        pageNumber = idx + 1,
+                        title = "$title · Sheet ${idx + 1}",
+                        bodyLines = lines,
+                    )
+                }
+            } else {
+                listOf(
+                    RenderedSlide(
+                        pageNumber = 1,
+                        title = title,
+                        bodyLines = listOf(
+                            tr(
+                                lang,
+                                "${sheetEntries.size} worksheet ditemukan dan siap dicoret-coret.",
+                                "${sheetEntries.size} worksheets loaded and ready for annotation.",
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }.getOrElse {
+            listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(tr(lang, "Gagal membuka file XLSX.", "Failed to open XLSX file.")),
+                    isWarning = true,
+                ),
+            )
+        }
+    }
+
+    private fun renderPlainText(file: File, title: String): List<RenderedSlide> {
+        val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+            .filter { it.isNotBlank() }
+        if (lines.isEmpty()) {
+            return listOf(RenderedSlide(pageNumber = 1, title = title, bodyLines = listOf("(Kosong)")))
+        }
+        return lines.chunked(14).mapIndexed { index, chunk ->
+            RenderedSlide(
+                pageNumber = index + 1,
+                title = "$title · ${index + 1}",
+                bodyLines = chunk,
+            )
+        }
+    }
+
+    private fun extractXmlParagraphs(
+        xmlBytes: ByteArray,
+        textTag: String,
+        paragraphTag: String,
+    ): List<String> {
+        val factory = XmlPullParserFactory.newInstance().apply {
+            isNamespaceAware = true
+        }
+        val parser = factory.newPullParser()
+        parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+
+        val paragraphs = mutableListOf<String>()
+        val currentParagraph = StringBuilder()
+        var inText = false
+
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    val localName = parser.name?.substringAfter(':') ?: ""
+                    if (localName == paragraphTag) {
+                        currentParagraph.clear()
+                    } else if (localName == textTag) {
+                        inText = true
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (inText) {
+                        currentParagraph.append(parser.text.orEmpty())
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val localName = parser.name?.substringAfter(':') ?: ""
+                    if (localName == textTag) {
+                        inText = false
+                    } else if (localName == paragraphTag) {
+                        val line = currentParagraph.toString().trim()
+                        if (line.isNotEmpty()) paragraphs.add(line)
+                        currentParagraph.clear()
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+        return paragraphs
+    }
+
+    private fun decodeScaledBitmap(bytes: ByteArray, maxWidth: Int): Bitmap? {
+        return runCatching {
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > maxWidth) {
+                sample *= 2
+            }
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        }.getOrNull()
+    }
+}
