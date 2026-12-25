@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -114,7 +116,7 @@ fun PreJoinLobbyScreen(
     onDeleteSavedMeeting: (String) -> Unit,
     onShareSavedMeeting: (MeetingRecord) -> Unit,
     onClearAutoStoppedNotice: () -> Unit,
-    onOpenUpdateUrl: () -> Unit,
+    onDismissUpdatePopup: () -> Unit,
 ) {
     val lang = state.lang
     var now by remember { mutableStateOf(Date()) }
@@ -279,10 +281,11 @@ fun PreJoinLobbyScreen(
                         .widthIn(max = 600.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    // In-app update available banner
-                    if (state.updateInfo?.hasUpdate == true) {
+                    // In-app update available notice (opens Profile menu, never direct GitHub link)
+                    val updateInfo = state.updateInfo
+                    if (updateInfo?.hasUpdate == true) {
                         Surface(
-                            onClick = onOpenUpdateUrl,
+                            onClick = { onOpenModal(LobbyModal.LOGIN) },
                             shape = RoundedCornerShape(14.dp),
                             color = ZiiTealSoft,
                             border = BorderStroke(1.dp, ZiiTeal.copy(alpha = 0.45f)),
@@ -300,21 +303,25 @@ fun PreJoinLobbyScreen(
                                     Text(
                                         text = tr(
                                             lang,
-                                            "Update tersedia: v${state.updateInfo.latestVersion}",
-                                            "Update available: v${state.updateInfo.latestVersion}",
+                                            "Update v${updateInfo.latestVersion} tersedia",
+                                            "Update v${updateInfo.latestVersion} available",
                                         ),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = Color(0xFF0F172A),
                                     )
                                     Text(
-                                        text = tr(lang, "Ketuk untuk mengunduh APK terbaru", "Tap to download the latest APK"),
+                                        text = tr(
+                                            lang,
+                                            "Unduh melalui menu Profil",
+                                            "Download in the Profile menu",
+                                        ),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = ZiiTealDark,
                                     )
                                 }
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                    contentDescription = null,
+                                    imageVector = Icons.Outlined.PersonOutline,
+                                    contentDescription = tr(lang, "Buka Profil", "Open Profile"),
                                     tint = ZiiTealDark,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -746,6 +753,94 @@ fun PreJoinLobbyScreen(
                 }
             }
         }
+    }
+
+    val popupUpdate = state.updateInfo
+    if (popupUpdate?.hasUpdate == true && !state.updatePopupDismissed && state.activeModal == LobbyModal.NONE) {
+        AlertDialog(
+            onDismissRequest = onDismissUpdatePopup,
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.SystemUpdate,
+                    contentDescription = null,
+                    tint = ZiiTealDark,
+                    modifier = Modifier.size(26.dp),
+                )
+            },
+            title = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = tr(lang, "Update Tersedia", "Update Available"),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = ZiiTealSoft,
+                        border = BorderStroke(1.dp, ZiiTeal.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = "v${popupUpdate.latestVersion}",
+                            fontFamily = JetBrainsMonoFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = ZiiTealDark,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            },
+            text = {
+                Text(
+                    text = buildString {
+                        append(
+                            tr(
+                                lang,
+                                "Update tersedia, silakan download di menu Profil.",
+                                "An update is available, please download it in the Profile menu.",
+                            ),
+                        )
+                        if (popupUpdate.fileSize.isNotBlank()) {
+                            append(" (${popupUpdate.fileSize})")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissUpdatePopup,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("update_popup_dismiss_button"),
+                ) {
+                    Text(tr(lang, "Tutup", "Close"))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDismissUpdatePopup()
+                        onOpenModal(LobbyModal.LOGIN)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("update_popup_profile_button"),
+                ) {
+                    Text(tr(lang, "Buka Profil", "Open Profile"))
+                }
+            },
+        )
     }
 }
 

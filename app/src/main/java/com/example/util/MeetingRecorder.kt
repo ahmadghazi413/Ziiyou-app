@@ -28,9 +28,14 @@ class MeetingRecorder(private val context: Context) {
     private var mediaRecorder: MediaRecorder? = null
     private var activeFile: File? = null
     private var audioActive = false
+    private var localMuted = false
+    private var audioPaused = false
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
 
-    fun startRecording(roomCode: String): Boolean {
+    fun startRecording(roomCode: String, startMuted: Boolean = false): Boolean {
         stopActiveRecorderSafely()
+        localMuted = startMuted
+        audioPaused = false
         val hasMic = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO,
@@ -55,7 +60,7 @@ class MeetingRecorder(private val context: Context) {
                 MediaRecorder()
             }
             recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 setAudioEncodingBitRate(96_000)
@@ -63,10 +68,17 @@ class MeetingRecorder(private val context: Context) {
                 setOutputFile(audioFile.absolutePath)
                 prepare()
                 start()
+                if (startMuted) {
+                    runCatching {
+                        pause()
+                        audioPaused = true
+                    }
+                }
             }
             mediaRecorder = recorder
             activeFile = audioFile
             audioActive = true
+            registerAudioDeviceReconnectCallback()
             true
         }.getOrElse {
             runCatching { audioFile.delete() }
@@ -75,6 +87,55 @@ class MeetingRecorder(private val context: Context) {
             audioActive = false
             false
         }
+    }
+
+    fun setLocalMuted(muted: Boolean) {
+        localMuted = muted
+        if (!audioActive) return
+        val recorder = mediaRecorder ?: return
+        runCatching {
+            if (muted && !audioPaused) {
+                recorder.pause()
+                audioPaused = true
+            } else if (!muted && audioPaused) {
+                recorder.resume()
+                audioPaused = false
+            }
+        }
+    }
+
+    private fun registerAudioDeviceReconnectCallback() {
+        unregisterAudioDeviceReconnectCallback()
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        val cb = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                if (audioActive && !localMuted && audioPaused) {
+                    runCatching {
+                        mediaRecorder?.resume()
+                        audioPaused = false
+                    }
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                if (audioActive && !localMuted && !audioPaused) {
+                    // Re-sync pause/resume cycle cleanly when mic route drops
+                    runCatching {
+                        mediaRecorder?.pause()
+                        mediaRecorder?.resume()
+                    }
+                }
+            }
+        }
+        audioDeviceCallback = cb
+        runCatching { am.registerAudioDeviceCallback(cb, null) }
+    }
+
+    private fun unregisterAudioDeviceReconnectCallback() {
+        val cb = audioDeviceCallback ?: return
+        audioDeviceCallback = null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        runCatching { am.unregisterAudioDeviceCallback(cb) }
     }
 
     fun stopRecording(
@@ -86,12 +147,14 @@ class MeetingRecorder(private val context: Context) {
         val currentFile = activeFile
         if (audioActive && mediaRecorder != null && currentFile != null) {
             runCatching {
+                if (audioPaused) mediaRecorder?.resume()
                 mediaRecorder?.stop()
             }
             stopActiveRecorderSafely()
             if (currentFile.exists() && currentFile.length() > 100L) {
                 activeFile = null
                 audioActive = false
+                audioPaused = false
                 return currentFile
             }
         }
@@ -110,13 +173,16 @@ class MeetingRecorder(private val context: Context) {
         fallbackFile.writeText(summaryText, Charsets.UTF_8)
         activeFile = null
         audioActive = false
+        audioPaused = false
         return fallbackFile
     }
 
     private fun stopActiveRecorderSafely() {
+        unregisterAudioDeviceReconnectCallback()
         runCatching { mediaRecorder?.reset() }
         runCatching { mediaRecorder?.release() }
         mediaRecorder = null
+        audioPaused = false
     }
 
     fun release() {

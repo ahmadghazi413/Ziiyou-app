@@ -24,7 +24,10 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.ConnectionQuality
+import com.example.service.MeetingAudioService
+import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackPublication
 import java.net.URLEncoder
@@ -44,6 +47,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import livekit.org.webrtc.PeerConnection
 import okhttp3.MediaType.Companion.toMediaType
@@ -62,6 +67,7 @@ data class RemoteVideoSlot(
     val participant: io.livekit.android.room.participant.Participant,
     val videoPublication: TrackPublication?,
     val isScreenShare: Boolean,
+    val camOn: Boolean,
     val micOn: Boolean,
     val handRaised: Boolean,
     val isSpeaking: Boolean,
@@ -77,12 +83,18 @@ sealed interface RoomNetworkEvent {
     data class HostChanged(val hostPeerId: String?) : RoomNetworkEvent
     data class PasswordStatus(val hasPassword: Boolean) : RoomNetworkEvent
     data class DocumentUpdated(val document: RemoteDocumentState?) : RoomNetworkEvent
+    data class DocumentsUpdated(
+        val documents: List<RemoteDocumentState>,
+        val activeDocId: String? = null,
+    ) : RoomNetworkEvent
     data class DocumentPageChanged(val docId: String, val pageIndex: Int) : RoomNetworkEvent
     data class SnapshotUpdated(val snapshot: RemoteSnapshotState?) : RoomNetworkEvent
     data class ScreenRelayUpdated(val frame: ScreenRelayFrame?) : RoomNetworkEvent
     data class ScreenRelayStopped(val senderId: String) : RoomNetworkEvent
     data class PresentationLayoutChanged(val layout: PresentationLayoutMode) : RoomNetworkEvent
     data class LocalQualityChanged(val quality: NetworkQuality) : RoomNetworkEvent
+    data class LocalMediaStateChanged(val micOn: Boolean? = null, val camOn: Boolean? = null) : RoomNetworkEvent
+    data class ModerationAction(val action: String, val byName: String? = null) : RoomNetworkEvent
     data class TtsAudioReceived(val senderName: String, val text: String, val audioBase64: String) : RoomNetworkEvent
     data class RecordingNotice(val started: Boolean) : RoomNetworkEvent
     data class RoomEnded(val byName: String?) : RoomNetworkEvent
@@ -151,9 +163,11 @@ class MeetingNetworkClient(context: Context) {
 
     private var roomEventJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var audioWatchdogJob: Job? = null
     private var liveKitConnectJob: Job? = null
     private var activeWebSocket: WebSocket? = null
     private var sessionNonce: Long = 0L
+    private val mediaMutex = Mutex()
 
     private var currentRoomCode: String = ""
     private var currentPeerId: String = ""
@@ -169,6 +183,8 @@ class MeetingNetworkClient(context: Context) {
     private var sfuEnabledInRoom: Boolean = false
     private var liveKitRetryAttempt: Int = 0
     private val wsPeerMap = LinkedHashMap<String, Participant>()
+    private var lastReportedLocalMicDead: Boolean = false
+    private var lastReportedLocalCamDead: Boolean = false
 
     @Volatile
     private var cachedTurnConfigs: List<TurnServerConfig> = emptyList()
@@ -315,8 +331,8 @@ class MeetingNetworkClient(context: Context) {
         val primaryTurn = collectedTurn.firstOrNull { it.urls.isNotEmpty() }
         val turnReady = primaryTurn != null
         val turnStatusText = when {
-            turnReady && turnHealthNote.isNotBlank() -> "TURN $turnHealthNote (${primaryTurn!!.source})"
-            turnReady -> "TURN aktif (${primaryTurn!!.source})"
+            primaryTurn != null && turnHealthNote.isNotBlank() -> "TURN $turnHealthNote (${primaryTurn.source})"
+            primaryTurn != null -> "TURN aktif (${primaryTurn.source})"
             else -> "STUN publik (TURN belum tersedia)"
         }
 
@@ -374,7 +390,7 @@ class MeetingNetworkClient(context: Context) {
 
         _connectionMode.value = ServerConnectionMode.CONNECTING
         _activeServerHost.value = DEFAULT_SERVER_URL
-        _connectionDetail.value = "Menghubungkan ke $DEFAULT_SERVER_URL/ws..."
+        _connectionDetail.value = "Menghubungkan ke server..."
 
         // Always refresh live SFU/TURN state in background when connecting if cache is empty
         if (cachedTurnConfigs.isEmpty() || cachedLiveKitUrl.isBlank()) {
@@ -401,7 +417,7 @@ class MeetingNetworkClient(context: Context) {
                         }
                         activeWebSocket = webSocket
                         _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                        _connectionDetail.value = "Tersambung ke WebSocket — meminta izin ruangan..."
+                        _connectionDetail.value = "Tersambung ke server — meminta izin ruangan..."
 
                         val joinPayload = JSONObject().apply {
                             put("type", "room:join")
@@ -419,6 +435,7 @@ class MeetingNetworkClient(context: Context) {
                         }
                         webSocket.send(joinPayload.toString())
                         startHeartbeat(mySession, webSocket)
+                        startAudioWatchdog(mySession)
 
                         if (!settled && cont.isActive) {
                             settled = true
@@ -450,7 +467,7 @@ class MeetingNetworkClient(context: Context) {
                             activeWebSocket = null
                             _connectionMode.value = ServerConnectionMode.ERROR
                             _connectionDetail.value = t.localizedMessage
-                                ?: "Gagal terhubung ke WebSocket ziiyou.web.id"
+                                ?: "Gagal terhubung ke server ziiyou.web.id"
                         }
                     }
 
@@ -461,7 +478,7 @@ class MeetingNetworkClient(context: Context) {
                             activeWebSocket = null
                             if (_liveKitRoom.value == null && _connectionMode.value != ServerConnectionMode.ERROR) {
                                 _connectionMode.value = ServerConnectionMode.OFFLINE
-                                _connectionDetail.value = reason.ifBlank { "Koneksi WebSocket ditutup" }
+                                _connectionDetail.value = reason.ifBlank { "Koneksi ke server ditutup" }
                             }
                         }
                     }
@@ -474,7 +491,7 @@ class MeetingNetworkClient(context: Context) {
 
         if (!opened && mySession == sessionNonce && _connectionMode.value != ServerConnectionMode.ERROR) {
             _connectionMode.value = ServerConnectionMode.ERROR
-            _connectionDetail.value = "Tidak dapat membuka wss://ziiyou.web.id/ws"
+            _connectionDetail.value = "Tidak dapat terhubung ke server ziiyou.web.id"
         }
     }
 
@@ -553,8 +570,22 @@ class MeetingNetworkClient(context: Context) {
                 val snap = parseSnapshot(obj.optJSONObject("sharedSnapshot"))
                 _incomingEvents.tryEmit(RoomNetworkEvent.SnapshotUpdated(snap))
 
-                val doc = parseDocument(obj.optJSONObject("sharedDocument"))
-                _incomingEvents.tryEmit(RoomNetworkEvent.DocumentUpdated(doc))
+                val docsFromArray = parseDocumentsArray(obj.optJSONArray("sharedDocuments"))
+                val activeDoc = parseDocument(obj.optJSONObject("sharedDocument"))
+                val resolvedDocs = when {
+                    docsFromArray.isNotEmpty() -> docsFromArray
+                    activeDoc != null -> listOf(activeDoc)
+                    else -> emptyList()
+                }
+                val activeDocId = obj.optString("activeDocId").takeIf { it.isNotBlank() }
+                    ?: obj.optString("activeDocumentId").takeIf { it.isNotBlank() }
+                    ?: activeDoc?.id
+                _incomingEvents.tryEmit(RoomNetworkEvent.DocumentsUpdated(resolvedDocs, activeDocId))
+                _incomingEvents.tryEmit(
+                    RoomNetworkEvent.DocumentUpdated(
+                        activeDoc ?: resolvedDocs.firstOrNull { it.id == activeDocId } ?: resolvedDocs.firstOrNull(),
+                    ),
+                )
 
                 // Chat history
                 obj.optJSONArray("messages")?.let { arr ->
@@ -589,7 +620,7 @@ class MeetingNetworkClient(context: Context) {
                 } else {
                     disconnectLiveKitOnly()
                     _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                    _connectionDetail.value = "Terhubung via WebSocket (ziiyou.web.id)"
+                    _connectionDetail.value = "Terhubung via Mesh (ziiyou.web.id)"
                 }
             }
             "rtc:sfu-status" -> {
@@ -601,7 +632,7 @@ class MeetingNetworkClient(context: Context) {
                 } else {
                     disconnectLiveKitOnly()
                     _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                    _connectionDetail.value = "Mode WebSocket aktif (SFU nonaktif)"
+                    _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
                 }
             }
             "rtc:turn-config" -> {
@@ -663,6 +694,14 @@ class MeetingNetworkClient(context: Context) {
                 val snap = parseSnapshot(obj.optJSONObject("snapshot"))
                 _incomingEvents.tryEmit(RoomNetworkEvent.SnapshotUpdated(snap))
             }
+            "documents:updated" -> {
+                val arr = obj.optJSONArray("sharedDocuments") ?: obj.optJSONArray("documents")
+                val docs = parseDocumentsArray(arr)
+                val activeDocId = obj.optString("activeDocId").takeIf { it.isNotBlank() }
+                    ?: obj.optString("activeDocumentId").takeIf { it.isNotBlank() }
+                    ?: obj.optString("docId").takeIf { it.isNotBlank() }
+                _incomingEvents.tryEmit(RoomNetworkEvent.DocumentsUpdated(docs, activeDocId))
+            }
             "document:updated" -> {
                 val doc = parseDocument(obj.optJSONObject("document"))
                 _incomingEvents.tryEmit(RoomNetworkEvent.DocumentUpdated(doc))
@@ -677,6 +716,35 @@ class MeetingNetworkClient(context: Context) {
             "presentation:layout" -> {
                 parsePresentationLayout(obj.optString("layout"))?.let { layout ->
                     _incomingEvents.tryEmit(RoomNetworkEvent.PresentationLayoutChanged(layout))
+                }
+            }
+            "host:mute", "host:mute-audio", "participant:force-mute" -> {
+                val targetId = obj.optString("targetPeerId").ifBlank { obj.optString("peerId") }
+                if (targetId.isBlank() || targetId == currentPeerId) {
+                    val byName = obj.optString("byName").ifBlank { obj.optString("hostName") }.takeIf { it.isNotBlank() }
+                    _incomingEvents.tryEmit(RoomNetworkEvent.ModerationAction("mute", byName))
+                }
+            }
+            "host:disable-video", "host:stop-video", "participant:force-cam-off" -> {
+                val targetId = obj.optString("targetPeerId").ifBlank { obj.optString("peerId") }
+                if (targetId.isBlank() || targetId == currentPeerId) {
+                    val byName = obj.optString("byName").ifBlank { obj.optString("hostName") }.takeIf { it.isNotBlank() }
+                    _incomingEvents.tryEmit(RoomNetworkEvent.ModerationAction("disable_cam", byName))
+                }
+            }
+            "moderation:action" -> {
+                val targetId = obj.optString("targetPeerId").ifBlank { obj.optString("peerId") }
+                if (targetId.isBlank() || targetId == currentPeerId) {
+                    val rawAction = obj.optString("action").lowercase()
+                    val normalized = when {
+                        rawAction.contains("mute") || rawAction.contains("mic") || rawAction.contains("audio") -> "mute"
+                        rawAction.contains("cam") || rawAction.contains("video") -> "disable_cam"
+                        else -> ""
+                    }
+                    if (normalized.isNotBlank()) {
+                        val byName = obj.optString("byName").ifBlank { obj.optString("hostName") }.takeIf { it.isNotBlank() }
+                        _incomingEvents.tryEmit(RoomNetworkEvent.ModerationAction(normalized, byName))
+                    }
                 }
             }
             "room:ended" -> {
@@ -750,7 +818,7 @@ class MeetingNetworkClient(context: Context) {
                     sfuEnabledInRoom = false
                     disconnectLiveKitOnly()
                     _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                    _connectionDetail.value = "Fallback ke mode WebSocket (ziiyou.web.id)"
+                    _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
                     return@onSuccess
                 }
                 cachedLiveKitUrl = payload.wsUrl
@@ -778,7 +846,7 @@ class MeetingNetworkClient(context: Context) {
                         lastSyncedAt = System.currentTimeMillis(),
                     )
                 } else {
-                    retryLiveKitIfNeeded(mySession, "Koneksi LiveKit gagal, mencoba ulang...")
+                    retryLiveKitIfNeeded(mySession, "Koneksi server gagal, mencoba ulang...")
                 }
             }.onFailure { err ->
                 Log.w(TAG, "fetchLiveKitToken failed: ${err.message}")
@@ -794,9 +862,9 @@ class MeetingNetworkClient(context: Context) {
                         serverHasIssue = true,
                     )
                     _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                    _connectionDetail.value = "WebSocket aktif (LiveKit error: $msg)"
+                    _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
                 } else {
-                    retryLiveKitIfNeeded(mySession, msg)
+                    retryLiveKitIfNeeded(mySession, "Menyambung ulang ke server...")
                 }
             }
         }
@@ -811,7 +879,7 @@ class MeetingNetworkClient(context: Context) {
             scheduleLiveKitConnect(mySession, delayMs = backoff)
         } else {
             _connectionMode.value = ServerConnectionMode.WEBSOCKET
-            _connectionDetail.value = "WebSocket aktif (LiveKit: $reason)"
+            _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
         }
     }
 
@@ -888,15 +956,15 @@ class MeetingNetworkClient(context: Context) {
                     when (event) {
                         is RoomEvent.Connected -> {
                             _connectionMode.value = ServerConnectionMode.LIVEKIT
-                            _connectionDetail.value = "LiveKit SFU (${wsUrl.removePrefix("wss://")})"
+                            _connectionDetail.value = "Server (ziiyou.web.id)"
                             syncLiveKitState(room)
                         }
                         is RoomEvent.Reconnecting -> {
-                            _connectionDetail.value = "Menyambung ulang LiveKit SFU..."
+                            _connectionDetail.value = "Menyambung ulang ke server..."
                         }
                         is RoomEvent.Reconnected -> {
                             _connectionMode.value = ServerConnectionMode.LIVEKIT
-                            _connectionDetail.value = "LiveKit SFU (${wsUrl.removePrefix("wss://")})"
+                            _connectionDetail.value = "Server (ziiyou.web.id)"
                             syncLiveKitState(room)
                         }
                         is RoomEvent.Disconnected -> {
@@ -904,7 +972,7 @@ class MeetingNetworkClient(context: Context) {
                             _localVideoPublication.value = null
                             if (activeWebSocket != null) {
                                 _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                                _connectionDetail.value = "WebSocket aktif (LiveKit terputus)"
+                                _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
                             } else {
                                 _connectionMode.value = ServerConnectionMode.OFFLINE
                                 _connectionDetail.value = event.reason?.name ?: "Terputus"
@@ -931,6 +999,13 @@ class MeetingNetworkClient(context: Context) {
                         is RoomEvent.TrackUnmuted,
                         is RoomEvent.ActiveSpeakersChanged,
                         -> syncLiveKitState(room)
+                        is RoomEvent.TrackSubscriptionFailed -> {
+                            Log.w(TAG, "TrackSubscriptionFailed: ${event.exception.message}")
+                            val failedPub = event.participant.getTrackPublication(Track.Source.MICROPHONE)
+                            if (failedPub is RemoteTrackPublication && failedPub.sid == event.sid) {
+                                runCatching { failedPub.setSubscribed(true) }
+                            }
+                        }
                         else -> Unit
                     }
                 }
@@ -949,11 +1024,19 @@ class MeetingNetworkClient(context: Context) {
                 )
             }
             room.connect(url = wsUrl, token = token, options = connectOptions)
-            runCatching { room.localParticipant.setMicrophoneEnabled(micOn) }
-            runCatching { room.localParticipant.setCameraEnabled(camOn) }
+            mediaMutex.withLock {
+                // Keep audio pipeline initialized even when joining muted so unmuting later never needs rejoin.
+                runCatching { room.localParticipant.setMicrophoneEnabled(currentMicOn) }
+                val localAudioTrack = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                if (!currentMicOn && localAudioTrack != null) {
+                    runCatching { localAudioTrack.rtcTrack.setEnabled(false) }
+                }
+                runCatching { room.localParticipant.setCameraEnabled(currentCamOn) }
+            }
+            MeetingAudioService.ensureAudioHealthy(appContext)
 
             _connectionMode.value = ServerConnectionMode.LIVEKIT
-            _connectionDetail.value = "LiveKit SFU (${wsUrl.removePrefix("wss://")})"
+            _connectionDetail.value = "Server (ziiyou.web.id)"
             syncLiveKitState(room)
             true
         } catch (e: CancellationException) {
@@ -967,12 +1050,33 @@ class MeetingNetworkClient(context: Context) {
 
     private fun syncLiveKitState(room: Room) {
         val localCamPub = room.localParticipant.getTrackPublication(Track.Source.CAMERA)
+        val localMicPub = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
         _localVideoPublication.value = localCamPub
+
+        // Detect unexpectedly ended/removed local hardware tracks and update UI accurately.
+        val micTrackDead = currentMicOn && localMicPub != null && localMicPub.track == null && !localMicPub.muted
+        if (micTrackDead && !lastReportedLocalMicDead) {
+            lastReportedLocalMicDead = true
+            currentMicOn = false
+            sendParticipantUpdate()
+            _incomingEvents.tryEmit(RoomNetworkEvent.LocalMediaStateChanged(micOn = false))
+        } else if (!micTrackDead && lastReportedLocalMicDead) {
+            lastReportedLocalMicDead = false
+        }
+        val camTrackDead = currentCamOn && localCamPub != null && localCamPub.track == null && !localCamPub.muted
+        if (camTrackDead && !lastReportedLocalCamDead) {
+            lastReportedLocalCamDead = true
+            currentCamOn = false
+            sendParticipantUpdate()
+            _incomingEvents.tryEmit(RoomNetworkEvent.LocalMediaStateChanged(camOn = false))
+        } else if (!camTrackDead && lastReportedLocalCamDead) {
+            lastReportedLocalCamDead = false
+        }
 
         val activeIds = room.activeSpeakers.map { it.identity?.value }.toSet()
         val remotes = room.remoteParticipants.values.toList()
 
-        // Merge LiveKit track states with WS participant directory so web+android names stay synced
+        // Merge LiveKit track states with WS participant directory using strict AND for camera visibility.
         val merged = LinkedHashMap<String, Participant>(wsPeerMap)
         remotes.forEach { remote ->
             val id = remote.identity?.value ?: return@forEach
@@ -980,11 +1084,17 @@ class MeetingNetworkClient(context: Context) {
             val name = existing?.name?.takeIf { it.isNotBlank() }
                 ?: remote.name?.takeIf { it.isNotBlank() }
                 ?: id
+            val camPub = remote.getTrackPublication(Track.Source.CAMERA)
+            val lkCamActive = remote.isCameraEnabled && camPub?.track != null && !camPub.muted
+            val effectiveCamOn = lkCamActive && (existing?.camOn ?: true)
+            val micPub = remote.getTrackPublication(Track.Source.MICROPHONE)
+            val lkMicActive = remote.isMicrophoneEnabled && (micPub == null || !micPub.muted)
+            val effectiveMicOn = lkMicActive && (existing?.micOn ?: true)
             merged[id] = Participant(
                 id = id,
                 name = name,
-                camOn = remote.isCameraEnabled || (existing?.camOn == true),
-                micOn = remote.isMicrophoneEnabled || (existing?.micOn == true),
+                camOn = effectiveCamOn,
+                micOn = effectiveMicOn,
                 screenSharing = remote.isScreenShareEnabled || (existing?.screenSharing == true),
                 handRaised = existing?.handRaised ?: false,
                 networkQuality = mapConnectionQuality(remote.connectionQuality),
@@ -996,12 +1106,17 @@ class MeetingNetworkClient(context: Context) {
         val videoSlots = mutableListOf<RemoteVideoSlot>()
         remotes.forEach { remote ->
             val id = remote.identity?.value ?: remote.sid?.value ?: return@forEach
-            val name = wsPeerMap[id]?.name?.takeIf { it.isNotBlank() }
+            val wsPeer = wsPeerMap[id]
+            val name = wsPeer?.name?.takeIf { it.isNotBlank() }
                 ?: remote.name?.takeIf { it.isNotBlank() }
                 ?: id
             val screenPub = remote.getTrackPublication(Track.Source.SCREEN_SHARE)
             val camPub = remote.getTrackPublication(Track.Source.CAMERA)
-            val handRaised = wsPeerMap[id]?.handRaised ?: false
+            val micPub = remote.getTrackPublication(Track.Source.MICROPHONE)
+            val handRaised = wsPeer?.handRaised ?: false
+            val lkCamActive = remote.isCameraEnabled && camPub?.track != null && !camPub.muted
+            val effectiveCamOn = lkCamActive && (wsPeer?.camOn ?: true)
+            val effectiveMicOn = remote.isMicrophoneEnabled && (micPub == null || !micPub.muted) && (wsPeer?.micOn ?: true)
 
             if (screenPub?.track != null && !screenPub.muted) {
                 videoSlots.add(
@@ -1011,9 +1126,10 @@ class MeetingNetworkClient(context: Context) {
                         participant = remote,
                         videoPublication = screenPub,
                         isScreenShare = true,
-                        micOn = remote.isMicrophoneEnabled,
+                        camOn = true,
+                        micOn = effectiveMicOn,
                         handRaised = handRaised,
-                        isSpeaking = id in activeIds,
+                        isSpeaking = id in activeIds && effectiveMicOn,
                     ),
                 )
             }
@@ -1024,13 +1140,63 @@ class MeetingNetworkClient(context: Context) {
                     participant = remote,
                     videoPublication = camPub,
                     isScreenShare = false,
-                    micOn = remote.isMicrophoneEnabled,
+                    camOn = effectiveCamOn,
+                    micOn = effectiveMicOn,
                     handRaised = handRaised,
-                    isSpeaking = id in activeIds,
+                    isSpeaking = id in activeIds && effectiveMicOn,
                 ),
             )
         }
         _remoteVideoSlots.value = videoSlots
+    }
+
+    private fun startAudioWatchdog(mySession: Long) {
+        audioWatchdogJob?.cancel()
+        audioWatchdogJob = scope.launch {
+            while (isActive && mySession == sessionNonce) {
+                delay(5_000L)
+                if (mySession != sessionNonce) break
+                // 1. Keep audio focus, MODE_IN_COMMUNICATION, and speaker/BT routing healthy.
+                MeetingAudioService.ensureAudioHealthy(appContext)
+                // 2. Ensure remote audio publications are not stuck unsubscribed/paused.
+                val room = _liveKitRoom.value
+                if (room != null) {
+                    room.remoteParticipants.values.forEach { remote ->
+                        val micPub = remote.getTrackPublication(Track.Source.MICROPHONE)
+                        if (micPub is RemoteTrackPublication && !micPub.subscribed) {
+                            runCatching { micPub.setSubscribed(true) }
+                        }
+                    }
+                    // Verify local audio track respects mute flag without tearing down remote tracks.
+                    val localMicTrack = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                    if (localMicTrack != null && !currentMicOn) {
+                        runCatching { localMicTrack.rtcTrack.setEnabled(false) }
+                    }
+                } else if (sfuEnabledInRoom && activeWebSocket != null && liveKitConnectJob?.isActive != true) {
+                    // 3. Auto-recover transient WebRTC disconnects while still in the room.
+                    liveKitRetryAttempt = 0
+                    scheduleLiveKitConnect(mySession, delayMs = 600L)
+                }
+            }
+        }
+    }
+
+    fun ensureConnectedAndAudioHealthy() {
+        MeetingAudioService.ensureAudioHealthy(appContext)
+        val mySession = sessionNonce
+        val room = _liveKitRoom.value
+        if (room != null) {
+            room.remoteParticipants.values.forEach { remote ->
+                val micPub = remote.getTrackPublication(Track.Source.MICROPHONE)
+                if (micPub is RemoteTrackPublication && !micPub.subscribed) {
+                    runCatching { micPub.setSubscribed(true) }
+                }
+            }
+            syncLiveKitState(room)
+        } else if (sfuEnabledInRoom && activeWebSocket != null && liveKitConnectJob?.isActive != true) {
+            liveKitRetryAttempt = 0
+            scheduleLiveKitConnect(mySession, delayMs = 300L)
+        }
     }
 
     /**
@@ -1175,16 +1341,29 @@ class MeetingNetworkClient(context: Context) {
         if (o == null) return null
         val id = o.optString("id")
         if (id.isBlank()) return null
+        val pages = o.optInt("totalPages", o.optInt("pageCount", 1)).coerceAtLeast(1)
+        val rawType = o.optString("fileType").ifBlank { "doc" }.lowercase()
+        val normalizedType = if (rawType == "htm" || rawType == "xhtml") "HTML" else rawType.uppercase()
         return RemoteDocumentState(
             id = id,
             senderId = o.optString("senderId"),
             senderName = o.optString("senderName").ifBlank { "Peserta" },
             title = o.optString("title").ifBlank { "Dokumen Rapat" },
-            fileType = o.optString("fileType").ifBlank { "doc" }.uppercase(),
-            pageCount = o.optInt("pageCount", 1).coerceAtLeast(1),
-            currentPage = o.optInt("currentPage", 0).coerceAtLeast(0),
+            fileType = normalizedType,
+            pageCount = pages,
+            currentPage = o.optInt("currentPage", 0).coerceIn(0, (pages - 1).coerceAtLeast(0)),
             aspectRatio = o.optDouble("aspectRatio", 16.0 / 9.0).toFloat().coerceIn(0.4f, 3.0f),
+            updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
         )
+    }
+
+    private fun parseDocumentsArray(arr: JSONArray?): List<RemoteDocumentState> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                parseDocument(arr.optJSONObject(i) ?: continue)?.let(::add)
+            }
+        }
     }
 
     private fun parseSnapshot(o: JSONObject?): RemoteSnapshotState? {
@@ -1282,27 +1461,53 @@ class MeetingNetworkClient(context: Context) {
     }
 
     suspend fun setMicrophoneEnabled(enabled: Boolean) {
-        currentMicOn = enabled
-        val room = _liveKitRoom.value
-        if (room != null) {
-            runCatching {
-                room.localParticipant.setMicrophoneEnabled(enabled)
-                syncLiveKitState(room)
+        mediaMutex.withLock {
+            currentMicOn = enabled
+            lastReportedLocalMicDead = false
+            val room = _liveKitRoom.value
+            if (room != null) {
+                runCatching {
+                    val existingAudioTrack = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                    if (!enabled && existingAudioTrack != null) {
+                        runCatching { existingAudioTrack.rtcTrack.setEnabled(false) }
+                    }
+                    room.localParticipant.setMicrophoneEnabled(enabled)
+                    if (enabled) {
+                        val nextAudioTrack = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                        runCatching { nextAudioTrack?.rtcTrack?.setEnabled(true) }
+                    }
+                    syncLiveKitState(room)
+                }.onFailure { err ->
+                    Log.w(TAG, "setMicrophoneEnabled($enabled) failed: ${err.message}")
+                    if (enabled) {
+                        currentMicOn = false
+                        _incomingEvents.tryEmit(RoomNetworkEvent.LocalMediaStateChanged(micOn = false))
+                    }
+                }
             }
+            sendParticipantUpdate()
         }
-        sendParticipantUpdate()
     }
 
     suspend fun setCameraEnabled(enabled: Boolean) {
-        currentCamOn = enabled
-        val room = _liveKitRoom.value
-        if (room != null) {
-            runCatching {
-                room.localParticipant.setCameraEnabled(enabled)
-                syncLiveKitState(room)
+        mediaMutex.withLock {
+            currentCamOn = enabled
+            lastReportedLocalCamDead = false
+            val room = _liveKitRoom.value
+            if (room != null) {
+                runCatching {
+                    room.localParticipant.setCameraEnabled(enabled)
+                    syncLiveKitState(room)
+                }.onFailure { err ->
+                    Log.w(TAG, "setCameraEnabled($enabled) failed: ${err.message}")
+                    if (enabled) {
+                        currentCamOn = false
+                        _incomingEvents.tryEmit(RoomNetworkEvent.LocalMediaStateChanged(camOn = false))
+                    }
+                }
             }
+            sendParticipantUpdate()
         }
-        sendParticipantUpdate()
     }
 
     fun updateLocalState(
@@ -1339,9 +1544,21 @@ class MeetingNetworkClient(context: Context) {
     }
 
     fun switchCamera() {
-        val room = _liveKitRoom.value ?: return
-        val localTrack = room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-        runCatching { localTrack?.switchCamera() }
+        scope.launch {
+            mediaMutex.withLock {
+                val room = _liveKitRoom.value ?: return@withLock
+                val localTrack = room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
+                if (localTrack != null) {
+                    runCatching { localTrack.switchCamera() }
+                        .onFailure { err -> Log.w(TAG, "switchCamera failed: ${err.message}") }
+                    // Preserve microphone state after camera switch.
+                    val localMicTrack = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+                    if (localMicTrack != null) {
+                        runCatching { localMicTrack.rtcTrack.setEnabled(currentMicOn) }
+                    }
+                }
+            }
+        }
     }
 
     fun sendChat(message: ChatMessage) {
@@ -1385,8 +1602,47 @@ class MeetingNetworkClient(context: Context) {
         )
     }
 
-    fun sendDocumentClear() {
-        sendWsPayload(JSONObject().put("type", "document:clear"))
+    fun sendDocumentSelect(docId: String) {
+        if (docId.isBlank()) return
+        sendWsPayload(
+            JSONObject().apply {
+                put("type", "document:select")
+                put("docId", docId)
+            },
+        )
+    }
+
+    fun sendDocumentClear(docId: String? = null) {
+        sendWsPayload(
+            JSONObject().apply {
+                put("type", "document:clear")
+                if (!docId.isNullOrBlank()) {
+                    put("docId", docId)
+                }
+            },
+        )
+    }
+
+    fun sendHostMutePeer(targetPeerId: String) {
+        if (targetPeerId.isBlank() || targetPeerId == currentPeerId) return
+        sendWsPayload(
+            JSONObject().apply {
+                put("type", "host:mute")
+                put("targetPeerId", targetPeerId)
+                put("isCreator", currentIsCreator)
+            },
+        )
+    }
+
+    fun sendHostDisableCamPeer(targetPeerId: String) {
+        if (targetPeerId.isBlank() || targetPeerId == currentPeerId) return
+        sendWsPayload(
+            JSONObject().apply {
+                put("type", "host:disable-video")
+                put("targetPeerId", targetPeerId)
+                put("isCreator", currentIsCreator)
+            },
+        )
     }
 
     fun sendPresentationLayout(layout: PresentationLayoutMode) {
@@ -1498,6 +1754,10 @@ class MeetingNetworkClient(context: Context) {
         liveKitConnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        audioWatchdogJob?.cancel()
+        audioWatchdogJob = null
+        lastReportedLocalMicDead = false
+        lastReportedLocalCamDead = false
         disconnectLiveKitOnly()
         activeWebSocket?.let { ws ->
             runCatching {

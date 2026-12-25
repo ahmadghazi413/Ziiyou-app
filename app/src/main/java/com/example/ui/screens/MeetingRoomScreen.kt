@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,10 +70,16 @@ import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material.icons.outlined.ViewWeek
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -85,9 +93,13 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -161,6 +173,8 @@ fun MeetingRoomScreen(
     onStopSharing: () -> Unit,
     onPrevSlide: () -> Unit,
     onNextSlide: () -> Unit,
+    onSelectSharedDocument: (String) -> Unit,
+    onCloseSharedDocument: (String) -> Unit,
     onBuildRemoteDocPageUrl: (RemoteDocumentState) -> String,
     onTogglePresentationLayout: () -> Unit,
     onTogglePinPeer: (String) -> Unit,
@@ -207,30 +221,26 @@ fun MeetingRoomScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            // Room info button
+                            // Room info pill (weighted so logo and room code never clip narrow screens)
                             Surface(
                                 onClick = onToggleInfoPopover,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier.testTag("room_info_button"),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .testTag("room_info_button"),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    ZiiYouMarkTile(size = 20.dp)
-                                    Icon(
-                                        imageVector = Icons.Outlined.Shield,
-                                        contentDescription = null,
-                                        tint = ZiiEmerald,
-                                        modifier = Modifier.size(14.dp),
-                                    )
+                                    ZiiYouMarkTile(size = 22.dp)
                                     Text(
                                         text = state.roomCode,
                                         fontFamily = JetBrainsMonoFamily,
@@ -238,6 +248,7 @@ fun MeetingRoomScreen(
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     if (state.roomPassword.isNotBlank() || state.hasRemotePassword) {
                                         Icon(
@@ -249,20 +260,22 @@ fun MeetingRoomScreen(
                                     }
                                     Icon(
                                         imageVector = Icons.Outlined.Info,
-                                        contentDescription = null,
+                                        contentDescription = tr(lang, "Info ruang", "Room info"),
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(13.dp),
                                     )
                                 }
                             }
 
+                            Spacer(Modifier.width(6.dp))
+
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 val (connLabel, connColor) = when (state.connectionMode) {
-                                    ServerConnectionMode.LIVEKIT -> "LiveKit" to ZiiEmerald
-                                    ServerConnectionMode.WEBSOCKET -> "WS" to ZiiTeal
+                                    ServerConnectionMode.LIVEKIT -> "Server" to ZiiEmerald
+                                    ServerConnectionMode.WEBSOCKET -> "Mesh" to ZiiTeal
                                     ServerConnectionMode.CONNECTING -> "..." to ZiiAmber
                                     ServerConnectionMode.ERROR, ServerConnectionMode.OFFLINE -> tr(lang, "Lokal", "Local") to ZiiAmber
                                 }
@@ -277,7 +290,8 @@ fun MeetingRoomScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = connColor,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                     )
                                 }
                                 if (state.isRecording) {
@@ -286,22 +300,23 @@ fun MeetingRoomScreen(
                                         color = ZiiRed,
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Outlined.FiberManualRecord,
                                                 contentDescription = null,
                                                 tint = Color.White,
-                                                modifier = Modifier.size(10.dp),
+                                                modifier = Modifier.size(9.dp),
                                             )
                                             Text(
                                                 text = formatDuration(state.recordingElapsedSec),
                                                 fontFamily = JetBrainsMonoFamily,
-                                                fontSize = 11.sp,
+                                                fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color.White,
+                                                maxLines = 1,
                                             )
                                         }
                                     }
@@ -314,7 +329,7 @@ fun MeetingRoomScreen(
                                     modifier = Modifier.testTag("room_leave_top_button"),
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
@@ -322,12 +337,13 @@ fun MeetingRoomScreen(
                                             imageVector = Icons.Outlined.CallEnd,
                                             contentDescription = stringResource(R.string.cd_leave_room),
                                             tint = Color.White,
-                                            modifier = Modifier.size(16.dp),
+                                            modifier = Modifier.size(15.dp),
                                         )
                                         Text(
                                             text = tr(lang, "Keluar", "End"),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = Color.White,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -387,8 +403,8 @@ fun MeetingRoomScreen(
                                         )
                                         Text(
                                             text = when (state.connectionMode) {
-                                                ServerConnectionMode.LIVEKIT -> tr(lang, "Terhubung ke LiveKit SFU (sinkron ziiyou.web.id)", "Connected to LiveKit SFU (ziiyou.web.id)")
-                                                ServerConnectionMode.WEBSOCKET -> tr(lang, "Terhubung via WebSocket (sinkron ziiyou.web.id)", "Connected via WebSocket (ziiyou.web.id)")
+                                                ServerConnectionMode.LIVEKIT -> tr(lang, "Terhubung ke Server (sinkron ziiyou.web.id)", "Connected to Server (ziiyou.web.id)")
+                                                ServerConnectionMode.WEBSOCKET -> tr(lang, "Terhubung via Mesh (sinkron ziiyou.web.id)", "Connected via Mesh (ziiyou.web.id)")
                                                 ServerConnectionMode.CONNECTING -> tr(lang, "Menghubungkan ke ziiyou.web.id...", "Connecting to ziiyou.web.id...")
                                                 ServerConnectionMode.ERROR -> state.connectionDetail.ifBlank {
                                                     tr(lang, "Server belum merespons. Coba hubungkan ulang.", "Server unreachable. Try reconnecting.")
@@ -539,19 +555,21 @@ fun MeetingRoomScreen(
                                                 .minimumInteractiveComponentSize()
                                                 .testTag("toggle_presentation_layout_button"),
                                         ) {
-                                            Box(
-                                                modifier = Modifier.padding(6.dp),
-                                                contentAlignment = Alignment.Center,
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                                             ) {
-                                                Icon(
-                                                    imageVector = if (state.presentationLayout == PresentationLayoutMode.TOP_BOTTOM) {
-                                                        Icons.Outlined.ViewWeek
-                                                    } else {
-                                                        Icons.Outlined.ViewAgenda
-                                                    },
-                                                    contentDescription = tr(lang, "Ubah tata letak", "Switch layout"),
-                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                SplitLayoutIcon(
+                                                    isTopBottom = state.presentationLayout == PresentationLayoutMode.TOP_BOTTOM,
+                                                    color = MaterialTheme.colorScheme.onSurface,
                                                     modifier = Modifier.size(16.dp),
+                                                )
+                                                Text(
+                                                    text = "Posisi",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
                                                 )
                                             }
                                         }
@@ -585,7 +603,7 @@ fun MeetingRoomScreen(
                                                 )
                                             }
                                         }
-                                        if (isLocalPresenter) {
+                                        if (state.canStopCurrentShare) {
                                             Surface(
                                                 onClick = onStopSharing,
                                                 shape = RoundedCornerShape(8.dp),
@@ -751,7 +769,7 @@ fun MeetingRoomScreen(
                                             }
                                         }
 
-                                        if (state.meetingSlides.size > 1) {
+                                        if (state.meetingSlides.size > 1 || state.openLocalDocuments.isNotEmpty()) {
                                             Surface(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomCenter)
@@ -761,35 +779,55 @@ fun MeetingRoomScreen(
                                             ) {
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                                     modifier = Modifier.padding(horizontal = 6.dp),
                                                 ) {
-                                                    IconButton(
-                                                        onClick = onPrevSlide,
-                                                        enabled = safeIndex > 0,
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
-                                                            contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
-                                                            tint = if (safeIndex > 0) Color.White else Color.Gray,
+                                                    if (state.meetingSlides.size > 1) {
+                                                        IconButton(
+                                                            onClick = onPrevSlide,
+                                                            enabled = safeIndex > 0,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
+                                                                contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
+                                                                tint = if (safeIndex > 0) Color.White else Color.Gray,
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = "${safeIndex + 1} / ${state.meetingSlides.size}",
+                                                            fontFamily = JetBrainsMonoFamily,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = Color.White,
+                                                        )
+                                                        IconButton(
+                                                            onClick = onNextSlide,
+                                                            enabled = safeIndex < state.meetingSlides.lastIndex,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                                                contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
+                                                                tint = if (safeIndex < state.meetingSlides.lastIndex) Color.White else Color.Gray,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Text(
+                                                            text = "1 / 1",
+                                                            fontFamily = JetBrainsMonoFamily,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(horizontal = 8.dp),
                                                         )
                                                     }
-                                                    Text(
-                                                        text = "${safeIndex + 1} / ${state.meetingSlides.size}",
-                                                        fontFamily = JetBrainsMonoFamily,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = Color.White,
+                                                    SharedFilesDropdownButton(
+                                                        lang = lang,
+                                                        localDocs = state.openLocalDocuments,
+                                                        remoteDocs = emptyList(),
+                                                        activeId = state.sharedMedia.id,
+                                                        canManageFiles = true,
+                                                        onSelectDoc = onSelectSharedDocument,
+                                                        onCloseDoc = onCloseSharedDocument,
+                                                        onAddFile = onOpenShareDialog,
                                                     )
-                                                    IconButton(
-                                                        onClick = onNextSlide,
-                                                        enabled = safeIndex < state.meetingSlides.lastIndex,
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                                                            contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
-                                                            tint = if (safeIndex < state.meetingSlides.lastIndex) Color.White else Color.Gray,
-                                                        )
-                                                    }
                                                 }
                                             }
                                         }
@@ -875,13 +913,55 @@ fun MeetingRoomScreen(
                                             shape = CircleShape,
                                             color = Color(0xCC0F172A),
                                         ) {
-                                            Text(
-                                                text = "${remoteDoc.currentPage + 1} / ${remoteDoc.pageCount}",
-                                                fontFamily = JetBrainsMonoFamily,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = Color.White,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                modifier = Modifier.padding(horizontal = 6.dp),
+                                            ) {
+                                                if (state.canStopCurrentShare && remoteDoc.pageCount > 1) {
+                                                    IconButton(
+                                                        onClick = onPrevSlide,
+                                                        enabled = remoteDoc.currentPage > 0,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
+                                                            contentDescription = tr(lang, "Slide sebelumnya", "Previous slide"),
+                                                            tint = if (remoteDoc.currentPage > 0) Color.White else Color.Gray,
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = "${remoteDoc.currentPage + 1} / ${remoteDoc.pageCount}",
+                                                    fontFamily = JetBrainsMonoFamily,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                )
+                                                if (state.canStopCurrentShare && remoteDoc.pageCount > 1) {
+                                                    IconButton(
+                                                        onClick = onNextSlide,
+                                                        enabled = remoteDoc.currentPage < remoteDoc.pageCount - 1,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                                            contentDescription = tr(lang, "Slide berikutnya", "Next slide"),
+                                                            tint = if (remoteDoc.currentPage < remoteDoc.pageCount - 1) Color.White else Color.Gray,
+                                                        )
+                                                    }
+                                                }
+                                                if (state.remoteDocuments.isNotEmpty()) {
+                                                    SharedFilesDropdownButton(
+                                                        lang = lang,
+                                                        localDocs = emptyList(),
+                                                        remoteDocs = state.remoteDocuments,
+                                                        activeId = remoteDoc.id,
+                                                        canManageFiles = state.canStopCurrentShare,
+                                                        onSelectDoc = onSelectSharedDocument,
+                                                        onCloseDoc = onCloseSharedDocument,
+                                                        onAddFile = onOpenShareDialog,
+                                                    )
+                                                }
+                                            }
                                         }
                                     } else if (remoteSnap != null) {
                                         val bmp = snapBmp
@@ -940,9 +1020,8 @@ fun MeetingRoomScreen(
 
                         val hasVideoStrip = state.remoteVideoSlots.isNotEmpty() || (state.camOn && hasCameraPermission)
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                            val useSideBySide = state.presentationLayout == PresentationLayoutMode.SIDE_BY_SIDE &&
-                                hasVideoStrip &&
-                                maxWidth >= 520.dp
+                            val useSideBySide = state.presentationLayout == PresentationLayoutMode.SIDE_BY_SIDE && hasVideoStrip
+                            val sideWidth = if (maxWidth >= 520.dp) 126.dp else 104.dp
 
                             if (useSideBySide) {
                                 Row(
@@ -956,11 +1035,14 @@ fun MeetingRoomScreen(
                                     )
                                     LazyColumn(
                                         modifier = Modifier
-                                            .width(126.dp)
+                                            .width(sideWidth)
                                             .fillMaxHeight(),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        items(state.remoteVideoSlots, key = { it.participantIdentity }) { slot ->
+                                        items(
+                                            items = state.remoteVideoSlots,
+                                            key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
+                                        ) { slot ->
                                             CompactRemoteVideoTile(
                                                 slot = slot,
                                                 room = state.liveKitRoom,
@@ -988,11 +1070,7 @@ fun MeetingRoomScreen(
                                     modifier = Modifier.fillMaxSize(),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    presentationCard(
-                                        Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth(),
-                                    )
+                                    // Participants placed on top when layout is TOP_BOTTOM (matches Posisi icon).
                                     if (hasVideoStrip) {
                                         LazyRow(
                                             modifier = Modifier
@@ -1000,7 +1078,10 @@ fun MeetingRoomScreen(
                                                 .height(86.dp),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            items(state.remoteVideoSlots, key = { it.participantIdentity }) { slot ->
+                                            items(
+                                                items = state.remoteVideoSlots,
+                                                key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
+                                            ) { slot ->
                                                 CompactRemoteVideoTile(
                                                     slot = slot,
                                                     room = state.liveKitRoom,
@@ -1023,6 +1104,11 @@ fun MeetingRoomScreen(
                                             }
                                         }
                                     }
+                                    presentationCard(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
                                 }
                             }
                         }
@@ -1059,7 +1145,7 @@ fun MeetingRoomScreen(
                                         )
                                         .clickable { onTogglePinPeer(primarySlot.participantIdentity) },
                                 ) {
-                                    if (primarySlot.videoPublication?.track != null && !primarySlot.videoPublication.muted && state.liveKitRoom != null) {
+                                    if ((primarySlot.isScreenShare || primarySlot.camOn) && primarySlot.videoPublication?.track != null && !primarySlot.videoPublication.muted && state.liveKitRoom != null) {
                                         VideoTrackView(
                                             trackReference = TrackReference(
                                                 participant = primarySlot.participant,
@@ -1155,7 +1241,10 @@ fun MeetingRoomScreen(
                                             .height(92.dp),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        items(extraSlots, key = { it.participantIdentity }) { slot ->
+                                        items(
+                                            items = extraSlots,
+                                            key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
+                                        ) { slot ->
                                             Box(
                                                 modifier = Modifier
                                                     .width(124.dp)
@@ -1169,7 +1258,7 @@ fun MeetingRoomScreen(
                                                     )
                                                     .clickable { onTogglePinPeer(slot.participantIdentity) },
                                             ) {
-                                                if (slot.videoPublication?.track != null && !slot.videoPublication.muted && state.liveKitRoom != null) {
+                                                if ((slot.isScreenShare || slot.camOn) && slot.videoPublication?.track != null && !slot.videoPublication.muted && state.liveKitRoom != null) {
                                                     VideoTrackView(
                                                         trackReference = TrackReference(
                                                             participant = slot.participant,
@@ -1440,23 +1529,24 @@ fun MeetingRoomScreen(
                 }
             }
 
-            // Floating Rounded Pill Bottom Control Dock (mirroring web MeetingRoom.tsx)
+            // Floating Rounded Control Dock (RoundedCornerShape prevents corner clipping when scrolled)
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 12.dp)
-                    .shadow(14.dp, CircleShape, spotColor = Color(0x300F172A)),
-                shape = CircleShape,
+                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                    .widthIn(max = 560.dp)
+                    .shadow(12.dp, RoundedCornerShape(22.dp), spotColor = Color(0x280F172A)),
+                shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
                 border = BorderStroke(1.25.dp, MaterialTheme.colorScheme.outline),
             ) {
                 Row(
                     modifier = Modifier
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     // Mic button with vertical level meter bar
                     DockActionButton(
@@ -1476,12 +1566,12 @@ fun MeetingRoomScreen(
                                 imageVector = if (state.micOn) Icons.Outlined.Mic else Icons.Outlined.MicOff,
                                 contentDescription = stringResource(R.string.cd_mic_toggle),
                                 tint = if (state.micOn) MaterialTheme.colorScheme.onSurface else ZiiRedBright,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                             Box(
                                 modifier = Modifier
-                                    .width(4.dp)
-                                    .height(18.dp)
+                                    .width(3.dp)
+                                    .height(16.dp)
                                     .clip(RoundedCornerShape(2.dp))
                                     .background(MaterialTheme.colorScheme.outline),
                                 contentAlignment = Alignment.BottomCenter,
@@ -1512,7 +1602,7 @@ fun MeetingRoomScreen(
                             imageVector = if (state.camOn) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
                             contentDescription = stringResource(R.string.cd_cam_toggle),
                             tint = if (state.camOn) MaterialTheme.colorScheme.onSurface else ZiiRedBright,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
@@ -1527,7 +1617,7 @@ fun MeetingRoomScreen(
                             imageVector = Icons.Outlined.AutoAwesome,
                             contentDescription = stringResource(R.string.cd_virtual_bg),
                             tint = if (state.bgMode != VirtualBgMode.NONE) ZiiPurple else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
@@ -1543,7 +1633,7 @@ fun MeetingRoomScreen(
                             imageVector = Icons.Outlined.Group,
                             contentDescription = tr(lang, "Peserta", "Participants"),
                             tint = if (state.sideTab == SidePanelTab.PARTICIPANTS) ZiiPurple else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
@@ -1559,7 +1649,7 @@ fun MeetingRoomScreen(
                             imageVector = Icons.Outlined.ChatBubbleOutline,
                             contentDescription = tr(lang, "Obrolan", "Chat"),
                             tint = if (state.sideTab == SidePanelTab.CHAT) ZiiPurple else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
@@ -1574,31 +1664,35 @@ fun MeetingRoomScreen(
                             imageVector = Icons.Outlined.BackHand,
                             contentDescription = stringResource(R.string.cd_raise_hand),
                             tint = if (state.handRaised) ZiiAmber else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
                     // Teal-Green Share Screen Pill
                     Surface(
                         onClick = if (state.sharedMedia != null) onStopSharing else onOpenShareDialog,
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(16.dp),
                         color = if (state.sharedMedia != null) ZiiRed else ZiiEmerald,
-                        modifier = Modifier.testTag("dock_share_button"),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("dock_share_button"),
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
                         ) {
                             Icon(
                                 imageVector = if (state.sharedMedia != null) Icons.Outlined.Stop else Icons.Outlined.PresentToAll,
                                 contentDescription = stringResource(R.string.cd_share_screen),
                                 tint = Color.White,
-                                modifier = Modifier.size(19.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                             Text(
                                 text = if (state.sharedMedia != null) "Stop" else tr(lang, "Bagikan", "Share"),
-                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                maxLines = 1,
                                 color = Color.White,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1616,7 +1710,7 @@ fun MeetingRoomScreen(
                             imageVector = if (state.isRecording) Icons.Outlined.Stop else Icons.Outlined.RadioButtonChecked,
                             contentDescription = stringResource(R.string.cd_record),
                             tint = if (state.isRecording) ZiiRedBright else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
 
@@ -1631,7 +1725,7 @@ fun MeetingRoomScreen(
                             imageVector = Icons.Outlined.Description,
                             contentDescription = tr(lang, "Catatan", "Notes"),
                             tint = if (state.sideTab == SidePanelTab.NOTES) ZiiPurple else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -1719,16 +1813,16 @@ private fun DockActionButton(
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .clip(CircleShape)
+            .clip(RoundedCornerShape(14.dp))
             .background(bgColor)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .padding(horizontal = 7.dp, vertical = 5.dp)
             .testTag(testTag),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Box {
                 icon()
@@ -1751,7 +1845,8 @@ private fun DockActionButton(
             }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
                 color = labelColor,
                 maxLines = 1,
             )
@@ -1809,7 +1904,7 @@ private fun CompactRemoteVideoTile(
             )
             .clickable(onClick = onClick),
     ) {
-        if (slot.videoPublication?.track != null && !slot.videoPublication.muted && room != null) {
+        if ((slot.isScreenShare || slot.camOn) && slot.videoPublication?.track != null && !slot.videoPublication.muted && room != null) {
             VideoTrackView(
                 trackReference = TrackReference(
                     participant = slot.participant,
@@ -1908,4 +2003,233 @@ private fun CompactLocalPreviewTile(
         }
     }
 }
+
+@Composable
+private fun SplitLayoutIcon(
+    isTopBottom: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val strokePx = 1.5.dp.toPx()
+        val w = size.width
+        val h = size.height
+        if (isTopBottom) {
+            // Top half solid (participants on top)
+            drawRect(
+                color = color,
+                topLeft = Offset(0f, 0f),
+                size = Size(w, h / 2f),
+            )
+        } else {
+            // Right half solid (participants on right)
+            drawRect(
+                color = color,
+                topLeft = Offset(w / 2f, 0f),
+                size = Size(w / 2f, h),
+            )
+        }
+        drawRect(
+            color = color,
+            topLeft = Offset(strokePx / 2f, strokePx / 2f),
+            size = Size(w - strokePx, h - strokePx),
+            style = Stroke(width = strokePx),
+        )
+        if (isTopBottom) {
+            drawLine(
+                color = color,
+                start = Offset(0f, h / 2f),
+                end = Offset(w, h / 2f),
+                strokeWidth = strokePx,
+            )
+        } else {
+            drawLine(
+                color = color,
+                start = Offset(w / 2f, 0f),
+                end = Offset(w / 2f, h),
+                strokeWidth = strokePx,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SharedFilesDropdownButton(
+    lang: com.example.model.AppLang,
+    localDocs: List<com.example.viewmodel.OpenSharedDocument>,
+    remoteDocs: List<RemoteDocumentState>,
+    activeId: String,
+    canManageFiles: Boolean,
+    onSelectDoc: (String) -> Unit,
+    onCloseDoc: (String) -> Unit,
+    onAddFile: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val count = if (localDocs.isNotEmpty()) localDocs.size else remoteDocs.size
+
+    Box {
+        Surface(
+            onClick = { expanded = true },
+            shape = CircleShape,
+            color = Color.White.copy(alpha = 0.16f),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("shared_files_dropdown_button"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.FolderOpen,
+                    contentDescription = tr(lang, "Daftar file", "File list"),
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = if (count > 1) "File ($count)" else "File",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            if (localDocs.isNotEmpty()) {
+                localDocs.forEach { entry ->
+                    val isActive = entry.media.id == activeId || entry.media.serverDocId == activeId
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (isActive) {
+                                    Icon(Icons.Outlined.Check, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(16.dp))
+                                } else {
+                                    Spacer(Modifier.size(16.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.media.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                    Text(
+                                        text = "${entry.media.fileTypeLabel} · ${entry.slides.size} hal",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        },
+                        trailingIcon = if (canManageFiles) {
+                            {
+                                IconButton(
+                                    onClick = {
+                                        expanded = false
+                                        onCloseDoc(entry.media.id)
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = tr(lang, "Tutup file", "Close file"),
+                                        tint = ZiiRed,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelectDoc(entry.media.id)
+                        },
+                    )
+                }
+            } else {
+                remoteDocs.forEach { doc ->
+                    val isActive = doc.id == activeId
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (isActive) {
+                                    Icon(Icons.Outlined.Check, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(16.dp))
+                                } else {
+                                    Spacer(Modifier.size(16.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = doc.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                    Text(
+                                        text = "${doc.fileType} · ${doc.pageCount} hal",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        },
+                        trailingIcon = if (canManageFiles) {
+                            {
+                                IconButton(
+                                    onClick = {
+                                        expanded = false
+                                        onCloseDoc(doc.id)
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = tr(lang, "Tutup file", "Close file"),
+                                        tint = ZiiRed,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelectDoc(doc.id)
+                        },
+                    )
+                }
+            }
+            if (canManageFiles && count < com.example.viewmodel.MAX_OPEN_SHARED_DOCS) {
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Outlined.Add, contentDescription = null, tint = ZiiEmerald, modifier = Modifier.size(16.dp))
+                            Text(tr(lang, "Tambah file ($count/${com.example.viewmodel.MAX_OPEN_SHARED_DOCS})", "Add file ($count/${com.example.viewmodel.MAX_OPEN_SHARED_DOCS})"))
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onAddFile()
+                    },
+                )
+            }
+        }
+    }
+}
+
 

@@ -449,13 +449,57 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                 latestVersion = androidVersion.ifBlank { "1.0.0" },
                 downloadUrl = androidUrl,
                 fileSize = androidFileSize,
-                sourceLabel = "Firestore Cloud",
+                sourceLabel = "Link Resmi Admin",
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
             null
+        }
+    }
+
+    suspend fun saveAppDownloadsAndroidUpdate(
+        androidUrl: String,
+        androidVersion: String,
+        androidFileSize: String = "",
+    ): Result<Unit> {
+        val path = "appSettings/appDownloads"
+        return try {
+            requireVerifiedUserId()
+            val cleanUrl = androidUrl.trim().take(500)
+            val cleanVer = androidVersion.trim().removePrefix("v").removePrefix("V").take(40)
+            val cleanSize = androidFileSize.trim().take(40)
+            if (cleanUrl.isNotEmpty() &&
+                !cleanUrl.startsWith("https://", ignoreCase = true) &&
+                !cleanUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                return Result.failure(IllegalArgumentException("Link harus diawali https:// atau http://"))
+            }
+            val docRef = db.collection("appSettings").document("appDownloads")
+            val existing = runCatching { docRef.get().await() }.getOrNull()
+            val existingWindowsUrl = existing?.getString("windowsUrl")?.take(500).orEmpty()
+            val payload = mapOf(
+                "enabled" to (cleanUrl.isNotEmpty() || existingWindowsUrl.isNotEmpty()),
+                "windowsUrl" to existingWindowsUrl,
+                "windowsVersion" to (existing?.getString("windowsVersion")?.take(40).orEmpty()),
+                "windowsFileSize" to (existing?.getString("windowsFileSize")?.take(40).orEmpty()),
+                "androidUrl" to cleanUrl,
+                "androidVersion" to cleanVer,
+                "androidFileSize" to cleanSize,
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (existing?.exists() == true) {
+                docRef.update(payload).await()
+            } else {
+                docRef.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
         }
     }
 

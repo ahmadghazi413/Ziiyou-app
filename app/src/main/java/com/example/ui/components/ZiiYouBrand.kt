@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,7 +55,9 @@ fun ZiiYouLogoFull(
         painter = painterResource(R.drawable.ziiyou_logo_full),
         contentDescription = stringResource(R.string.cd_ziiyou_logo),
         contentScale = ContentScale.Fit,
-        modifier = modifier.height(height),
+        modifier = modifier
+            .height(height)
+            .widthIn(max = 160.dp),
     )
 }
 
@@ -63,20 +66,21 @@ fun ZiiYouMarkTile(
     size: Dp = 30.dp,
     modifier: Modifier = Modifier,
 ) {
+    val innerPad = (size * 0.14f).coerceAtLeast(2.dp)
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape((size * 0.28f).coerceAtLeast(5.dp)))
             .background(Color.White)
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-            .padding(4.dp),
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape((size * 0.28f).coerceAtLeast(5.dp)))
+            .padding(innerPad),
         contentAlignment = Alignment.Center,
     ) {
         Image(
             painter = painterResource(R.drawable.ziiyou_mark),
             contentDescription = stringResource(R.string.cd_ziiyou_logo),
             contentScale = ContentScale.Fit,
-            modifier = Modifier.size(size - 8.dp),
+            modifier = Modifier.fillMaxSize(),
         )
     }
 }

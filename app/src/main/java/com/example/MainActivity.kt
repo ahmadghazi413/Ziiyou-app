@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +32,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.components.BackgroundDialog
@@ -62,6 +66,17 @@ private fun ZiiYouApp(
 
     LaunchedEffect(Unit) {
         viewModel.tryAutoSignIn(context)
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     var hasCameraPermission by remember {
@@ -112,7 +127,7 @@ private fun ZiiYouApp(
                         viewModel.shareInviteIntent(context, meeting)
                     },
                     onClearAutoStoppedNotice = viewModel::clearAutoStoppedNotice,
-                    onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
+                    onDismissUpdatePopup = viewModel::dismissUpdatePopup,
                 )
 
                 LobbyModalHost(
@@ -148,6 +163,7 @@ private fun ZiiYouApp(
                     onRefreshLiveKitTurn = { viewModel.refreshLiveKitAndTurn(manual = true) },
                     onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
                     onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
+                    onSaveCustomUpdateConfig = viewModel::saveCustomUpdateConfig,
                     onSignInWithGoogle = viewModel::signInWithGoogle,
                     onSignInWithGoogleBrowser = viewModel::signInWithGoogleBrowser,
                     onSignOut = { viewModel.signOut(context) },
@@ -168,6 +184,8 @@ private fun ZiiYouApp(
                     onStopSharing = viewModel::stopSharing,
                     onPrevSlide = viewModel::prevSlide,
                     onNextSlide = viewModel::nextSlide,
+                    onSelectSharedDocument = viewModel::selectSharedDocument,
+                    onCloseSharedDocument = viewModel::closeSharedDocument,
                     onBuildRemoteDocPageUrl = viewModel::buildRemoteDocumentPageUrl,
                     onTogglePresentationLayout = viewModel::togglePresentationLayout,
                     onTogglePinPeer = viewModel::togglePin,
@@ -204,6 +222,9 @@ private fun ZiiYouApp(
                     onShareRecording = { clip -> viewModel.shareRecording(context, clip) },
                     onOpenRecording = { clip -> viewModel.openRecording(context, clip) },
                     onDeleteRecording = viewModel::deleteRecording,
+                    onRenameSelf = viewModel::renameSelf,
+                    onHostMutePeer = viewModel::hostMutePeer,
+                    onHostDisableCamPeer = viewModel::hostDisableCamPeer,
                 )
             }
 

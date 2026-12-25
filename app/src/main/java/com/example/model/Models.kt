@@ -186,7 +186,11 @@ data class RemoteDocumentState(
     val pageCount: Int,
     val currentPage: Int,
     val aspectRatio: Float = 16f / 9f,
-)
+    val updatedAt: Long = System.currentTimeMillis(),
+) {
+    val totalPages: Int
+        get() = pageCount
+}
 
 data class RemoteSnapshotState(
     val id: String,

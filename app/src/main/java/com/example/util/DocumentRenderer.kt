@@ -96,6 +96,7 @@ object DocumentRenderer {
             ext == "ppt" -> handleLegacyPpt(localFile, title, lang)
             ext == "docx" -> renderDocx(localFile, title, lang)
             ext == "xlsx" -> renderXlsx(localFile, title, lang)
+            ext in listOf("html", "htm", "xhtml") || isHtmlFile(localFile) -> renderHtml(localFile, title, lang)
             ext in listOf("txt", "csv", "md", "json", "log") -> renderPlainText(localFile, title)
             isZipArchive(localFile) -> {
                 // Unknown extension but OOXML zip container (some Android file managers strip .pptx extension)
@@ -124,8 +125,9 @@ object DocumentRenderer {
             if (f.exists() && f.length() > 0L) return f
         }
         val uri = Uri.parse(pathOrUri)
-        if (uri.scheme == "file" && uri.path != null) {
-            val f = File(uri.path!!)
+        val filePath = uri.path
+        if (uri.scheme == "file" && !filePath.isNullOrBlank()) {
+            val f = File(filePath)
             if (f.exists() && f.length() > 0L) return f
         }
         if (uri.scheme == "content") {
@@ -432,6 +434,110 @@ object DocumentRenderer {
                     pageNumber = 1,
                     title = title,
                     bodyLines = listOf(tr(lang, "Gagal membuka file XLSX.", "Failed to open XLSX file.")),
+                    isWarning = true,
+                ),
+            )
+        }
+    }
+
+    private fun isHtmlFile(file: File): Boolean = runCatching {
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(256)
+            val read = input.read(buf)
+            if (read <= 0) return@use false
+            val head = String(buf, 0, read, Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
+            head.startsWith("<!doctype html") || head.startsWith("<html") || head.contains("<body")
+        }
+    }.getOrDefault(false)
+
+    private fun renderHtml(file: File, title: String, lang: AppLang): List<RenderedSlide> {
+        return runCatching {
+            val maxHtmlBytes = 512 * 1024
+            val raw = FileInputStream(file).use { input ->
+                val buf = ByteArray(maxHtmlBytes)
+                var totalRead = 0
+                while (totalRead < maxHtmlBytes) {
+                    val n = input.read(buf, totalRead, maxHtmlBytes - totalRead)
+                    if (n <= 0) break
+                    totalRead += n
+                }
+                String(buf, 0, totalRead, Charsets.UTF_8)
+            }
+            val docTitleMatch = Regex("(?is)<title[^>]*>(.*?)</title>").find(raw)
+            val docTitle = docTitleMatch?.groupValues?.getOrNull(1)
+                ?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim() }
+                ?.takeIf { it.isNotBlank() }
+                ?: title
+
+            // Strip head, comments, and executable/embedded blocks safely (no script/iframe execution)
+            val stripped = raw
+                .replace(Regex("(?is)<!--.*?-->"), " ")
+                .replace(Regex("(?is)<head\\b[^>]*>.*?</head>"), "\n")
+                .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), "\n")
+                .replace(Regex("(?is)<script\\b[^>]*>.*$"), "\n")
+                .replace(Regex("(?is)<style\\b[^>]*>.*?</style>"), "\n")
+                .replace(Regex("(?is)<style\\b[^>]*>.*$"), "\n")
+                .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), "\n")
+                .replace(Regex("(?is)<iframe\\b[^>]*>.*?</iframe>"), "\n")
+                .replace(Regex("(?is)<iframe\\b[^>]*/>"), "\n")
+                .replace(Regex("(?is)<object\\b[^>]*>.*?</object>"), "\n")
+                .replace(Regex("(?is)<embed\\b[^>]*>"), "\n")
+                .replace(Regex("(?is)<form\\b[^>]*>.*?</form>"), "\n")
+                .replace(Regex("(?is)<svg\\b[^>]*>.*?</svg>"), "\n")
+                .replace(Regex("(?is)<(br|hr)\\s*/?>"), "\n")
+                .replace(Regex("(?is)</(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote)>"), "\n")
+                .replace(Regex("(?is)<(h[1-6])\\b[^>]*>"), "\n[H] ")
+                .replace(Regex("(?is)<li\\b[^>]*>"), "\n- ")
+                .replace(Regex("(?is)<[^>]+>"), " ")
+
+            val decoded = android.text.Html.fromHtml(
+                stripped.replace("\n", "<br/>"),
+                android.text.Html.FROM_HTML_MODE_COMPACT,
+            ).toString()
+
+            val lines = decoded
+                .lines()
+                .map { it.replace(Regex("[ \\t\\u00A0]+"), " ").trim() }
+                .filter { it.isNotEmpty() }
+                .map { line -> line.removePrefix("[H] ").trim() }
+                .filter { it.isNotEmpty() }
+
+            if (lines.isEmpty()) {
+                return@runCatching listOf(
+                    RenderedSlide(
+                        pageNumber = 1,
+                        title = docTitle,
+                        bodyLines = listOf(
+                            tr(
+                                lang,
+                                "File HTML tidak berisi teks yang dapat ditampilkan.",
+                                "HTML file contains no displayable text.",
+                            ),
+                        ),
+                        isWarning = true,
+                    ),
+                )
+            }
+
+            lines.take(300).chunked(10).mapIndexed { index, chunk ->
+                RenderedSlide(
+                    pageNumber = index + 1,
+                    title = if (index == 0) docTitle else "$docTitle · Hal ${index + 1}",
+                    bodyLines = chunk,
+                )
+            }
+        }.getOrElse { err ->
+            listOf(
+                RenderedSlide(
+                    pageNumber = 1,
+                    title = title,
+                    bodyLines = listOf(
+                        tr(
+                            lang,
+                            "Gagal membaca file HTML: ${err.localizedMessage ?: "Format tidak valid"}",
+                            "Failed to read HTML file: ${err.localizedMessage ?: "Invalid format"}",
+                        ),
+                    ),
                     isWarning = true,
                 ),
             )

@@ -164,11 +164,11 @@ fun ShareDialog(
                     ShareChoiceCard(
                         icon = Icons.Outlined.Description,
                         accent = ZiiPurple,
-                        title = tr(lang, "File Materi (PDF / PPT / Office)", "Document File (PDF / PPT / Office)"),
+                        title = tr(lang, "File Materi (PDF / PPT / Office / HTML)", "Document File (PDF / PPT / Office / HTML)"),
                         subtitle = tr(
                             lang,
-                            "Bagikan slide PPTX, PDF, DOCX, atau XLSX",
-                            "Share PPTX slides, PDF, DOCX, or XLSX files",
+                            "Bagikan slide PPTX, PDF, DOCX, XLSX, atau HTML",
+                            "Share PPTX slides, PDF, DOCX, XLSX, or HTML files",
                         ),
                         testTag = "share_document_card",
                         onClick = {
@@ -183,6 +183,8 @@ fun ShareDialog(
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                     "application/vnd.ms-excel",
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    "text/html",
+                                    "application/xhtml+xml",
                                     "text/csv",
                                     "text/plain",
                                     "application/zip",

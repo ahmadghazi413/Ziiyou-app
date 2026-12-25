@@ -162,6 +162,7 @@ fun LobbyModalHost(
     onRefreshLiveKitTurn: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
+    onSaveCustomUpdateConfig: (url: String, version: String, fileSize: String) -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
@@ -284,6 +285,7 @@ fun LobbyModalHost(
                             onRefreshLiveKitTurn = onRefreshLiveKitTurn,
                             onCheckUpdate = onCheckUpdate,
                             onOpenUpdateUrl = onOpenUpdateUrl,
+                            onSaveCustomUpdateConfig = onSaveCustomUpdateConfig,
                             onSignInWithGoogle = onSignInWithGoogle,
                             onSignInWithGoogleBrowser = onSignInWithGoogleBrowser,
                             onSignOut = onSignOut,
@@ -1175,6 +1177,7 @@ private fun AccountModalContent(
     onRefreshLiveKitTurn: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
+    onSaveCustomUpdateConfig: (url: String, version: String, fileSize: String) -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
@@ -1780,7 +1783,7 @@ private fun AccountModalContent(
                         Text(tr(lang, "Cek Update", "Check Update"))
                     }
                 }
-                if (state.updateInfo?.hasUpdate == true) {
+                if (state.updateInfo?.hasUpdate == true && state.updateInfo.downloadUrl.isNotBlank()) {
                     Button(
                         onClick = onOpenUpdateUrl,
                         colors = ButtonDefaults.buttonColors(containerColor = ZiiEmerald),
@@ -1792,7 +1795,98 @@ private fun AccountModalContent(
                     ) {
                         Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(tr(lang, "Unduh APK", "Get Update"))
+                        Text(tr(lang, "Unduh Update", "Get Update"))
+                    }
+                }
+            }
+            if (state.isAdmin) {
+                var urlInput by remember(state.updateInfo?.downloadUrl) {
+                    mutableStateOf(state.updateInfo?.downloadUrl.orEmpty())
+                }
+                var versionInput by remember(state.updateInfo?.latestVersion) {
+                    mutableStateOf(state.updateInfo?.latestVersion.orEmpty())
+                }
+                var sizeInput by remember(state.updateInfo?.fileSize) {
+                    mutableStateOf(state.updateInfo?.fileSize.orEmpty())
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                Text(
+                    text = tr(lang, "Admin: Link Update APK", "Admin: APK Update Link"),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ZiiPurple,
+                )
+                Text(
+                    text = tr(
+                        lang,
+                        "Masukkan link download sendiri (bukan GitHub) agar pengguna dapat mengunduh dari menu Profil.",
+                        "Enter a custom download URL so users can download updates from the Profile menu.",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text(tr(lang, "Link Download (https://...)", "Download Link (https://...)")) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_update_url_input"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = versionInput,
+                        onValueChange = { versionInput = it },
+                        label = { Text(tr(lang, "Versi Terbaru", "Latest Version")) },
+                        placeholder = { Text("1.0.8") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_update_version_input"),
+                    )
+                    OutlinedTextField(
+                        value = sizeInput,
+                        onValueChange = { sizeInput = it },
+                        label = { Text(tr(lang, "Ukuran (opsional)", "Size (optional)")) },
+                        placeholder = { Text("42 MB") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_update_size_input"),
+                    )
+                }
+                Button(
+                    onClick = { onSaveCustomUpdateConfig(urlInput, versionInput, sizeInput) },
+                    enabled = !state.isSavingUpdateConfig,
+                    colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("admin_save_update_link_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (state.isSavingUpdateConfig) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr(lang, "Menyimpan...", "Saving..."))
+                    } else {
+                        Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Simpan Link Update", "Save Update Link"))
                     }
                 }
             }

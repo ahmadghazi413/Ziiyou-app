@@ -40,6 +40,7 @@ import com.example.model.VirtualBgPreset
 import com.example.network.MeetingNetworkClient
 import com.example.network.RemoteVideoSlot
 import com.example.network.RoomNetworkEvent
+import com.example.service.MeetingAudioService
 import com.example.util.AudioCuePlayer
 import com.example.util.DocumentRenderer
 import com.example.util.GoogleSignInOutcome
@@ -80,6 +81,14 @@ import kotlinx.coroutines.launch
 
 const val ADMIN_EMAIL = "ahmadghazi413@gmail.com"
 const val AUTO_MEDIA_REFRESH_INTERVAL_MS = 2L * 60L * 60L * 1000L // 2 hours (matches ziiyou.web.id)
+const val MAX_OPEN_SHARED_DOCS = 3
+
+data class OpenSharedDocument(
+    val media: SharedMediaItem,
+    val slides: List<RenderedSlide>,
+    val currentSlideIndex: Int = 0,
+    val serverDoc: RemoteDocumentState? = null,
+)
 
 data class ZiiYouUiState(
     val darkTheme: Boolean = false,
@@ -122,11 +131,14 @@ data class ZiiYouUiState(
     val annotateColorHex: Long = 0xFFEF4444L,
     val strokes: List<AnnotationStroke> = emptyList(),
     val sharedMedia: SharedMediaItem? = null,
+    val openLocalDocuments: List<OpenSharedDocument> = emptyList(),
     val meetingSlides: List<RenderedSlide> = emptyList(),
     val currentSlideIndex: Int = 0,
     val isLoadingDocument: Boolean = false,
     val isUploadingDocument: Boolean = false,
     val remoteDocument: RemoteDocumentState? = null,
+    val remoteDocuments: List<RemoteDocumentState> = emptyList(),
+    val activeRemoteDocId: String? = null,
     val remoteSnapshot: RemoteSnapshotState? = null,
     val remoteScreenRelay: ScreenRelayFrame? = null,
     val hostPeerId: String? = null,
@@ -155,12 +167,23 @@ data class ZiiYouUiState(
     val liveKitTurnSync: LiveKitTurnSyncState = LiveKitTurnSyncState(serverUrl = DEFAULT_SERVER_URL),
     val updateInfo: AppUpdateInfo? = null,
     val isCheckingUpdate: Boolean = false,
+    val updatePopupDismissed: Boolean = false,
+    val isSavingUpdateConfig: Boolean = false,
 ) {
     val activeRoomNotes: List<MeetingNote>
         get() = notes.filter { it.roomCode == roomCode }
 
     val isLocalHost: Boolean
         get() = hostPeerId.isNullOrBlank() || hostPeerId == localPeerId
+
+    val isCreatorOfCurrentRoom: Boolean
+        get() {
+            val uid = currentUser?.uid.orEmpty()
+            return uid.isNotBlank() && meetings.any { it.roomCode == roomCode && it.ownerId == uid }
+        }
+
+    val canStopCurrentShare: Boolean
+        get() = sharedMedia != null || isLocalHost || isCreatorOfCurrentRoom
 
     val isAdmin: Boolean
         get() = currentUser?.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true
@@ -381,15 +404,62 @@ class MeetingViewModel @JvmOverloads constructor(
                     is RoomNetworkEvent.PasswordStatus -> {
                         _uiState.update { it.copy(hasRemotePassword = event.hasPassword) }
                     }
+                    is RoomNetworkEvent.DocumentsUpdated -> {
+                        _uiState.update { state ->
+                            val docs = event.documents.take(MAX_OPEN_SHARED_DOCS)
+                            val desiredActiveId = event.activeDocId
+                                ?: state.activeRemoteDocId?.takeIf { prevId -> docs.any { it.id == prevId } }
+                                ?: docs.maxByOrNull { it.updatedAt }?.id
+                                ?: docs.firstOrNull()?.id
+                            val activeDoc = docs.firstOrNull { it.id == desiredActiveId } ?: docs.firstOrNull()
+                            val nextLocalDocs = state.openLocalDocuments.map { open ->
+                                val match = docs.firstOrNull { it.id == open.media.serverDocId }
+                                if (match != null) open.copy(serverDoc = match) else open
+                            }
+                            val nextStrokes = if (docs.isEmpty()) {
+                                state.strokes.filterNot { it.scopeKey.startsWith("doc:") }
+                            } else {
+                                state.strokes
+                            }
+                            state.copy(
+                                remoteDocuments = docs,
+                                activeRemoteDocId = activeDoc?.id,
+                                remoteDocument = activeDoc,
+                                openLocalDocuments = nextLocalDocs,
+                                strokes = nextStrokes,
+                            )
+                        }
+                    }
                     is RoomNetworkEvent.DocumentUpdated -> {
                         _uiState.update { state ->
                             val doc = event.document
                             if (doc != null && doc.senderId == state.localPeerId) {
+                                val nextRemoteDocs = (state.remoteDocuments.filterNot { it.id == doc.id } + doc)
+                                    .takeLast(MAX_OPEN_SHARED_DOCS)
+                                val nextLocalDocs = state.openLocalDocuments.map { open ->
+                                    if (open.media.id == state.sharedMedia?.id || open.media.serverDocId == doc.id) {
+                                        open.copy(
+                                            media = open.media.copy(serverDocId = doc.id),
+                                            serverDoc = doc,
+                                        )
+                                    } else {
+                                        open
+                                    }
+                                }
                                 state.copy(
                                     remoteDocument = doc,
+                                    remoteDocuments = nextRemoteDocs,
+                                    activeRemoteDocId = doc.id,
                                     sharedMedia = state.sharedMedia?.copy(serverDocId = doc.id),
+                                    openLocalDocuments = nextLocalDocs,
                                 )
                             } else {
+                                val nextRemoteDocs = if (doc == null) {
+                                    emptyList()
+                                } else {
+                                    (state.remoteDocuments.filterNot { it.id == doc.id } + doc)
+                                        .takeLast(MAX_OPEN_SHARED_DOCS)
+                                }
                                 val nextStrokes = if (doc == null) {
                                     state.strokes.filterNot { it.scopeKey.startsWith("doc:") }
                                 } else {
@@ -397,6 +467,8 @@ class MeetingViewModel @JvmOverloads constructor(
                                 }
                                 state.copy(
                                     remoteDocument = doc,
+                                    remoteDocuments = nextRemoteDocs,
+                                    activeRemoteDocId = doc?.id,
                                     strokes = nextStrokes,
                                 )
                             }
@@ -404,16 +476,23 @@ class MeetingViewModel @JvmOverloads constructor(
                     }
                     is RoomNetworkEvent.DocumentPageChanged -> {
                         _uiState.update { state ->
-                            val doc = state.remoteDocument
-                            if (doc != null && doc.id == event.docId) {
-                                state.copy(
-                                    remoteDocument = doc.copy(
-                                        currentPage = event.pageIndex.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0)),
-                                    ),
-                                )
-                            } else {
-                                state
+                            val updatedList = state.remoteDocuments.map { d ->
+                                if (d.id == event.docId) {
+                                    d.copy(currentPage = event.pageIndex.coerceIn(0, (d.pageCount - 1).coerceAtLeast(0)))
+                                } else {
+                                    d
+                                }
                             }
+                            val doc = state.remoteDocument
+                            val nextDoc = if (doc != null && doc.id == event.docId) {
+                                doc.copy(currentPage = event.pageIndex.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0)))
+                            } else {
+                                doc
+                            }
+                            state.copy(
+                                remoteDocument = nextDoc,
+                                remoteDocuments = updatedList,
+                            )
                         }
                     }
                     is RoomNetworkEvent.SnapshotUpdated -> {
@@ -443,6 +522,43 @@ class MeetingViewModel @JvmOverloads constructor(
                     }
                     is RoomNetworkEvent.LocalQualityChanged -> {
                         _uiState.update { it.copy(localNetworkQuality = event.quality) }
+                    }
+                    is RoomNetworkEvent.LocalMediaStateChanged -> {
+                        val lang = _uiState.value.lang
+                        if (event.micOn != null) {
+                            _uiState.update { it.copy(micOn = event.micOn) }
+                            recorder.setLocalMuted(!event.micOn)
+                            if (!event.micOn) {
+                                showToast(tr(lang, "Mikrofon terputus.", "Microphone disconnected."))
+                            }
+                        }
+                        if (event.camOn != null) {
+                            _uiState.update { it.copy(camOn = event.camOn) }
+                            if (!event.camOn) {
+                                showToast(tr(lang, "Kamera terputus.", "Camera disconnected."))
+                            }
+                        }
+                    }
+                    is RoomNetworkEvent.ModerationAction -> {
+                        val lang = _uiState.value.lang
+                        val byLabel = event.byName?.takeIf { it.isNotBlank() } ?: "Host"
+                        when (event.action) {
+                            "mute" -> {
+                                if (_uiState.value.micOn) {
+                                    _uiState.update { it.copy(micOn = false) }
+                                    recorder.setLocalMuted(true)
+                                    viewModelScope.launch { networkClient.setMicrophoneEnabled(false) }
+                                }
+                                showToast(tr(lang, "$byLabel membisukan mikrofon Anda.", "$byLabel muted your microphone."))
+                            }
+                            "disable_cam" -> {
+                                if (_uiState.value.camOn) {
+                                    _uiState.update { it.copy(camOn = false) }
+                                    viewModelScope.launch { networkClient.setCameraEnabled(false) }
+                                }
+                                showToast(tr(lang, "$byLabel mematikan kamera Anda.", "$byLabel turned off your camera."))
+                            }
+                        }
                     }
                     is RoomNetworkEvent.TtsAudioReceived -> {
                         AudioCuePlayer.playBase64Audio(getApplication(), event.audioBase64)
@@ -606,8 +722,8 @@ class MeetingViewModel @JvmOverloads constructor(
                 val summary = if (synced.liveKitReady || synced.turnReady) {
                     tr(
                         lang,
-                        "LiveKit & TURN disinkronkan ke ziiyou.web.id",
-                        "LiveKit & TURN synced to ziiyou.web.id",
+                        "Koneksi media disinkronkan ke ziiyou.web.id",
+                        "Media connection synced to ziiyou.web.id",
                     )
                 } else {
                     tr(
@@ -665,8 +781,38 @@ class MeetingViewModel @JvmOverloads constructor(
     fun toggleMic() {
         val next = !_uiState.value.micOn
         _uiState.update { it.copy(micOn = next) }
+        recorder.setLocalMuted(!next)
         if (_uiState.value.joined) {
             viewModelScope.launch { networkClient.setMicrophoneEnabled(next) }
+        }
+    }
+
+    fun renameSelf(newName: String) {
+        val clean = newName.trim().take(40)
+        if (clean.isEmpty()) return
+        updateDisplayName(clean)
+        showToast(tr(_uiState.value.lang, "Nama diubah menjadi $clean", "Name updated to $clean"))
+    }
+
+    fun hostMutePeer(peerId: String) {
+        val state = _uiState.value
+        if (!state.joined || !(state.isLocalHost || state.isCreatorOfCurrentRoom)) return
+        networkClient.sendHostMutePeer(peerId)
+        val peerName = state.participants.firstOrNull { it.id == peerId }?.name ?: tr(state.lang, "peserta", "participant")
+        showToast(tr(state.lang, "Meminta $peerName membisukan mikrofon.", "Requested $peerName to mute mic."))
+    }
+
+    fun hostDisableCamPeer(peerId: String) {
+        val state = _uiState.value
+        if (!state.joined || !(state.isLocalHost || state.isCreatorOfCurrentRoom)) return
+        networkClient.sendHostDisableCamPeer(peerId)
+        val peerName = state.participants.firstOrNull { it.id == peerId }?.name ?: tr(state.lang, "peserta", "participant")
+        showToast(tr(state.lang, "Meminta $peerName mematikan kamera.", "Requested $peerName to turn off camera."))
+    }
+
+    fun onAppResumed() {
+        if (_uiState.value.joined) {
+            networkClient.ensureConnectedAndAudioHealthy()
         }
     }
 
@@ -772,24 +918,29 @@ class MeetingViewModel @JvmOverloads constructor(
         val app = getApplication<Application>()
         val state = _uiState.value
         val lang = state.lang
+        if (state.openLocalDocuments.size >= MAX_OPEN_SHARED_DOCS) {
+            _uiState.update { it.copy(shareDialogOpen = false) }
+            showToast(
+                tr(
+                    lang,
+                    "Maksimal $MAX_OPEN_SHARED_DOCS file terbuka bersamaan. Tutup salah satu file dari menu File.",
+                    "Maximum $MAX_OPEN_SHARED_DOCS files open simultaneously. Close one from the File menu.",
+                ),
+            )
+            return
+        }
         val hadImage = state.sharedMedia?.imageUri != null
-        val hadDoc = state.sharedMedia?.serverDocId != null || state.sharedMedia?.documentUri != null
         _uiState.update {
             it.copy(
                 shareDialogOpen = false,
                 isLoadingDocument = true,
                 isUploadingDocument = false,
-                meetingSlides = emptyList(),
-                currentSlideIndex = 0,
-                strokes = emptyList(),
                 remoteSnapshot = if (it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
-                remoteDocument = if (it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
             )
         }
         viewModelScope.launch {
-            if (state.joined) {
-                if (hadImage) networkClient.sendSnapshotClear()
-                if (hadDoc) networkClient.sendDocumentClear()
+            if (state.joined && hadImage) {
+                networkClient.sendSnapshotClear()
             }
             val cached = DocumentRenderer.copyDocumentToCache(app, uri, displayName)
             if (cached == null) {
@@ -816,10 +967,11 @@ class MeetingViewModel @JvmOverloads constructor(
                 return@launch
             }
 
-            val extLabel = displayName.substringAfterLast('.', fileType)
-                .uppercase(Locale.ROOT)
-                .take(4)
-                .ifBlank { fileType.take(4) }
+            val rawExt = displayName.substringAfterLast('.', fileType)
+                .lowercase(Locale.ROOT)
+                .ifBlank { fileType.lowercase(Locale.ROOT) }
+            val normalizedFileType = if (rawExt == "htm" || rawExt == "xhtml") "html" else rawExt
+            val extLabel = normalizedFileType.uppercase(Locale.ROOT).take(4).ifBlank { "DOC" }
 
             val item = SharedMediaItem(
                 senderId = state.localPeerId,
@@ -829,13 +981,6 @@ class MeetingViewModel @JvmOverloads constructor(
                 fileTypeLabel = extLabel,
             )
 
-            _uiState.update {
-                it.copy(
-                    sharedMedia = item,
-                    isLoadingDocument = true,
-                )
-            }
-
             val slides = DocumentRenderer.loadPresentationSlides(
                 context = app,
                 documentPathOrUri = cached.absolutePath,
@@ -844,8 +989,17 @@ class MeetingViewModel @JvmOverloads constructor(
                 lang = lang,
             )
 
-            _uiState.update {
-                it.copy(
+            val openEntry = OpenSharedDocument(
+                media = item,
+                slides = slides,
+                currentSlideIndex = 0,
+            )
+
+            _uiState.update { current ->
+                val nextOpen = (current.openLocalDocuments + openEntry).takeLast(MAX_OPEN_SHARED_DOCS)
+                current.copy(
+                    sharedMedia = item,
+                    openLocalDocuments = nextOpen,
                     meetingSlides = slides,
                     currentSlideIndex = 0,
                     isLoadingDocument = false,
@@ -860,23 +1014,43 @@ class MeetingViewModel @JvmOverloads constructor(
                     roomCode = _uiState.value.roomCode,
                     peerId = _uiState.value.localPeerId,
                     title = displayName,
-                    fileType = extLabel.lowercase(Locale.ROOT),
+                    fileType = normalizedFileType,
                     aspectRatio = aspectRatio,
                     pagesDataUrls = dataUrls,
                 )
                 uploadRes.onSuccess { doc ->
                     _uiState.update { current ->
+                        val nextOpen = current.openLocalDocuments.map { entry ->
+                            if (entry.media.id == item.id) {
+                                entry.copy(
+                                    media = entry.media.copy(serverDocId = doc.id),
+                                    serverDoc = doc,
+                                )
+                            } else {
+                                entry
+                            }
+                        }
+                        val nextRemoteDocs = (current.remoteDocuments.filterNot { it.id == doc.id } + doc)
+                            .takeLast(MAX_OPEN_SHARED_DOCS)
                         current.copy(
                             isUploadingDocument = false,
                             remoteDocument = doc,
-                            sharedMedia = current.sharedMedia?.copy(serverDocId = doc.id),
+                            remoteDocuments = nextRemoteDocs,
+                            activeRemoteDocId = doc.id,
+                            openLocalDocuments = nextOpen,
+                            sharedMedia = if (current.sharedMedia?.id == item.id) {
+                                current.sharedMedia.copy(serverDocId = doc.id)
+                            } else {
+                                current.sharedMedia
+                            },
                         )
                     }
+                    networkClient.sendDocumentSelect(doc.id)
                     showToast(
                         tr(
                             lang,
-                            "Materi disinkronkan ke web (${doc.pageCount} hal): $displayName",
-                            "Presentation synced to web (${doc.pageCount} pages): $displayName",
+                            "Materi disinkronkan (${doc.pageCount} hal): $displayName",
+                            "Presentation synced (${doc.pageCount} pages): $displayName",
                         ),
                     )
                 }.onFailure { err ->
@@ -884,8 +1058,8 @@ class MeetingViewModel @JvmOverloads constructor(
                     showToast(
                         tr(
                             lang,
-                            "Dibuka lokal (${slides.size} hal), gagal unggah ke web: ${err.localizedMessage}",
-                            "Opened locally (${slides.size} pages), web upload failed: ${err.localizedMessage}",
+                            "Dibuka lokal (${slides.size} hal), gagal unggah: ${err.localizedMessage}",
+                            "Opened locally (${slides.size} pages), upload failed: ${err.localizedMessage}",
                         ),
                     )
                 }
@@ -901,25 +1075,162 @@ class MeetingViewModel @JvmOverloads constructor(
         }
     }
 
+    fun selectSharedDocument(id: String) {
+        val state = _uiState.value
+        val localMatch = state.openLocalDocuments.firstOrNull { it.media.id == id || it.media.serverDocId == id }
+        if (localMatch != null) {
+            _uiState.update {
+                it.copy(
+                    sharedMedia = localMatch.media,
+                    meetingSlides = localMatch.slides,
+                    currentSlideIndex = localMatch.currentSlideIndex,
+                    activeRemoteDocId = localMatch.media.serverDocId ?: it.activeRemoteDocId,
+                    remoteDocument = localMatch.serverDoc ?: it.remoteDocument,
+                )
+            }
+            val serverDocId = localMatch.media.serverDocId
+            if (state.joined && !serverDocId.isNullOrBlank()) {
+                networkClient.sendDocumentSelect(serverDocId)
+                networkClient.sendDocumentPage(serverDocId, localMatch.currentSlideIndex)
+            }
+            return
+        }
+        val remoteMatch = state.remoteDocuments.firstOrNull { it.id == id } ?: return
+        _uiState.update {
+            it.copy(
+                activeRemoteDocId = remoteMatch.id,
+                remoteDocument = remoteMatch,
+            )
+        }
+        if (state.joined && state.canStopCurrentShare) {
+            networkClient.sendDocumentSelect(remoteMatch.id)
+        }
+    }
+
+    fun closeSharedDocument(id: String) {
+        val state = _uiState.value
+        val localMatch = state.openLocalDocuments.firstOrNull { it.media.id == id || it.media.serverDocId == id }
+        if (localMatch != null) {
+            val remaining = state.openLocalDocuments.filterNot { it.media.id == localMatch.media.id }
+            val closingServerDocId = localMatch.media.serverDocId
+            val nextActive = if (state.sharedMedia?.id == localMatch.media.id) remaining.lastOrNull() else {
+                remaining.firstOrNull { it.media.id == state.sharedMedia?.id } ?: remaining.lastOrNull()
+            }
+            val nextRemoteDocs = if (!closingServerDocId.isNullOrBlank()) {
+                state.remoteDocuments.filterNot { it.id == closingServerDocId }
+            } else {
+                state.remoteDocuments
+            }
+            _uiState.update { current ->
+                current.copy(
+                    openLocalDocuments = remaining,
+                    sharedMedia = nextActive?.media,
+                    meetingSlides = nextActive?.slides.orEmpty(),
+                    currentSlideIndex = nextActive?.currentSlideIndex ?: 0,
+                    remoteDocuments = nextRemoteDocs,
+                    activeRemoteDocId = nextActive?.media?.serverDocId ?: nextRemoteDocs.lastOrNull()?.id,
+                    remoteDocument = nextActive?.serverDoc ?: nextRemoteDocs.lastOrNull(),
+                    annotateOpen = if (nextActive == null && nextRemoteDocs.isEmpty()) false else current.annotateOpen,
+                )
+            }
+            if (state.joined) {
+                if (!closingServerDocId.isNullOrBlank()) {
+                    networkClient.sendDocumentClear(closingServerDocId)
+                }
+                val nextServerDocId = nextActive?.media?.serverDocId
+                if (!nextServerDocId.isNullOrBlank()) {
+                    networkClient.sendDocumentSelect(nextServerDocId)
+                } else if (remaining.isEmpty()) {
+                    networkClient.updateLocalState(screenSharing = false)
+                }
+            }
+            return
+        }
+
+        if (!state.canStopCurrentShare) return
+        val remoteMatch = state.remoteDocuments.firstOrNull { it.id == id } ?: return
+        val remainingRemote = state.remoteDocuments.filterNot { it.id == id }
+        val nextRemote = if (state.activeRemoteDocId == id) remainingRemote.lastOrNull() else state.remoteDocument
+        _uiState.update {
+            it.copy(
+                remoteDocuments = remainingRemote,
+                activeRemoteDocId = nextRemote?.id,
+                remoteDocument = nextRemote,
+            )
+        }
+        if (state.joined) {
+            networkClient.sendDocumentClear(remoteMatch.id)
+            if (nextRemote != null) {
+                networkClient.sendDocumentSelect(nextRemote.id)
+            }
+        }
+    }
+
     fun nextSlide() {
         val state = _uiState.value
-        if (state.meetingSlides.isEmpty()) return
-        val next = (state.currentSlideIndex + 1).coerceAtMost(state.meetingSlides.lastIndex)
-        _uiState.update { it.copy(currentSlideIndex = next) }
-        val serverDocId = state.sharedMedia?.serverDocId
-        if (state.joined && !serverDocId.isNullOrBlank()) {
-            networkClient.sendDocumentPage(serverDocId, next)
+        if (state.meetingSlides.isNotEmpty()) {
+            val next = (state.currentSlideIndex + 1).coerceAtMost(state.meetingSlides.lastIndex)
+            val activeMediaId = state.sharedMedia?.id
+            _uiState.update { current ->
+                current.copy(
+                    currentSlideIndex = next,
+                    openLocalDocuments = current.openLocalDocuments.map { entry ->
+                        if (entry.media.id == activeMediaId) entry.copy(currentSlideIndex = next) else entry
+                    },
+                )
+            }
+            val serverDocId = state.sharedMedia?.serverDocId
+            if (state.joined && !serverDocId.isNullOrBlank()) {
+                networkClient.sendDocumentPage(serverDocId, next)
+            }
+            return
+        }
+        val remoteDoc = state.remoteDocument
+        if (remoteDoc != null && state.canStopCurrentShare) {
+            val next = (remoteDoc.currentPage + 1).coerceAtMost((remoteDoc.pageCount - 1).coerceAtLeast(0))
+            if (next != remoteDoc.currentPage) {
+                _uiState.update { current ->
+                    current.copy(
+                        remoteDocument = remoteDoc.copy(currentPage = next),
+                        remoteDocuments = current.remoteDocuments.map { if (it.id == remoteDoc.id) it.copy(currentPage = next) else it },
+                    )
+                }
+                if (state.joined) networkClient.sendDocumentPage(remoteDoc.id, next)
+            }
         }
     }
 
     fun prevSlide() {
         val state = _uiState.value
-        if (state.meetingSlides.isEmpty()) return
-        val prev = (state.currentSlideIndex - 1).coerceAtLeast(0)
-        _uiState.update { it.copy(currentSlideIndex = prev) }
-        val serverDocId = state.sharedMedia?.serverDocId
-        if (state.joined && !serverDocId.isNullOrBlank()) {
-            networkClient.sendDocumentPage(serverDocId, prev)
+        if (state.meetingSlides.isNotEmpty()) {
+            val prev = (state.currentSlideIndex - 1).coerceAtLeast(0)
+            val activeMediaId = state.sharedMedia?.id
+            _uiState.update { current ->
+                current.copy(
+                    currentSlideIndex = prev,
+                    openLocalDocuments = current.openLocalDocuments.map { entry ->
+                        if (entry.media.id == activeMediaId) entry.copy(currentSlideIndex = prev) else entry
+                    },
+                )
+            }
+            val serverDocId = state.sharedMedia?.serverDocId
+            if (state.joined && !serverDocId.isNullOrBlank()) {
+                networkClient.sendDocumentPage(serverDocId, prev)
+            }
+            return
+        }
+        val remoteDoc = state.remoteDocument
+        if (remoteDoc != null && state.canStopCurrentShare) {
+            val prev = (remoteDoc.currentPage - 1).coerceAtLeast(0)
+            if (prev != remoteDoc.currentPage) {
+                _uiState.update { current ->
+                    current.copy(
+                        remoteDocument = remoteDoc.copy(currentPage = prev),
+                        remoteDocuments = current.remoteDocuments.map { if (it.id == remoteDoc.id) it.copy(currentPage = prev) else it },
+                    )
+                }
+                if (state.joined) networkClient.sendDocumentPage(remoteDoc.id, prev)
+            }
         }
     }
 
@@ -933,19 +1244,28 @@ class MeetingViewModel @JvmOverloads constructor(
 
     fun stopSharing() {
         val state = _uiState.value
-        val hadImage = state.sharedMedia?.imageUri != null
-        val hadDoc = state.sharedMedia?.serverDocId != null || state.sharedMedia?.documentUri != null
+        if (!state.canStopCurrentShare) return
+        val hadImage = state.sharedMedia?.imageUri != null || state.remoteSnapshot != null
+        val hadDoc = state.sharedMedia?.serverDocId != null ||
+            state.sharedMedia?.documentUri != null ||
+            state.openLocalDocuments.isNotEmpty() ||
+            state.remoteDocument != null ||
+            state.remoteDocuments.isNotEmpty()
+        val clearAllRemote = state.isLocalHost || state.isCreatorOfCurrentRoom
         _uiState.update {
             it.copy(
                 sharedMedia = null,
+                openLocalDocuments = emptyList(),
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 isLoadingDocument = false,
                 isUploadingDocument = false,
                 annotateOpen = false,
                 strokes = emptyList(),
-                remoteDocument = if (it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
-                remoteSnapshot = if (it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
+                remoteDocument = if (clearAllRemote || it.remoteDocument?.senderId == it.localPeerId) null else it.remoteDocument,
+                remoteDocuments = if (clearAllRemote) emptyList() else it.remoteDocuments.filterNot { d -> d.senderId == it.localPeerId },
+                activeRemoteDocId = if (clearAllRemote) null else it.activeRemoteDocId,
+                remoteSnapshot = if (clearAllRemote || it.remoteSnapshot?.senderId == it.localPeerId) null else it.remoteSnapshot,
             )
         }
         if (state.joined) {
@@ -1025,6 +1345,7 @@ class MeetingViewModel @JvmOverloads constructor(
                 meetings = nextMeetings,
             )
         }
+        MeetingAudioService.start(getApplication(), cleanCode)
         connectCurrentRoomToServer()
         viewModelScope.launch {
             storage.saveMeetings(nextMeetings)
@@ -1054,6 +1375,7 @@ class MeetingViewModel @JvmOverloads constructor(
                 messages = emptyList(),
             )
         }
+        MeetingAudioService.start(getApplication(), cleanCode)
         connectCurrentRoomToServer()
         viewModelScope.launch {
             val remoteRecord = if (firebaseAuth.currentUser?.isEmailVerified == true) {
@@ -1113,6 +1435,7 @@ class MeetingViewModel @JvmOverloads constructor(
                 meetings = updated,
             )
         }
+        MeetingAudioService.start(getApplication(), activeRecord.roomCode)
         connectCurrentRoomToServer()
         viewModelScope.launch {
             storage.saveMeetings(updated)
@@ -1182,6 +1505,7 @@ class MeetingViewModel @JvmOverloads constructor(
         if (endForAll) {
             networkClient.sendEndRoomForAll()
         }
+        MeetingAudioService.stop(getApplication())
         networkClient.disconnect()
         notesSyncJob?.cancel()
         notesSyncJob = null
@@ -1209,11 +1533,14 @@ class MeetingViewModel @JvmOverloads constructor(
                 sideTab = SidePanelTab.NONE,
                 annotateOpen = false,
                 sharedMedia = null,
+                openLocalDocuments = emptyList(),
                 meetingSlides = emptyList(),
                 currentSlideIndex = 0,
                 isLoadingDocument = false,
                 isUploadingDocument = false,
                 remoteDocument = null,
+                remoteDocuments = emptyList(),
+                activeRemoteDocId = null,
                 remoteSnapshot = null,
                 remoteScreenRelay = null,
                 hostPeerId = null,
@@ -1415,7 +1742,10 @@ class MeetingViewModel @JvmOverloads constructor(
     private fun startRecordingInternal() {
         AudioCuePlayer.playCue(getApplication(), R.raw.start_recording_ziiyou)
         if (_uiState.value.joined) networkClient.sendRecordingNotice(started = true)
-        val audioCaptured = recorder.startRecording(_uiState.value.roomCode)
+        val audioCaptured = recorder.startRecording(
+            roomCode = _uiState.value.roomCode,
+            startMuted = !_uiState.value.micOn,
+        )
         _uiState.update { it.copy(isRecording = true, recordingElapsedSec = 0) }
         if (!audioCaptured) {
             showToast(
@@ -1569,9 +1899,77 @@ class MeetingViewModel @JvmOverloads constructor(
 
     fun clearAutoStoppedNotice() = _uiState.update { it.copy(autoStoppedNotice = null) }
 
+    fun dismissUpdatePopup() = _uiState.update { it.copy(updatePopupDismissed = true) }
+
+    fun saveCustomUpdateConfig(url: String, version: String, fileSize: String) {
+        val current = _uiState.value
+        if (!current.isAdmin || current.isSavingUpdateConfig) return
+        val lang = current.lang
+        val cleanUrl = url.trim()
+        if (cleanUrl.isNotEmpty() &&
+            !cleanUrl.startsWith("https://", ignoreCase = true) &&
+            !cleanUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            showToast(
+                tr(
+                    lang,
+                    "Link unduhan harus diawali https:// atau http://",
+                    "Download link must start with https:// or http://",
+                ),
+            )
+            return
+        }
+        val cleanVersion = version.trim().removePrefix("v").removePrefix("V")
+        if (cleanUrl.isNotEmpty() && cleanVersion.isBlank()) {
+            showToast(
+                tr(
+                    lang,
+                    "Isi versi terbaru terlebih dahulu (contoh: 1.0.8).",
+                    "Please enter the latest version (example: 1.0.8).",
+                ),
+            )
+            return
+        }
+        val cleanSize = fileSize.trim()
+        _uiState.update { it.copy(isSavingUpdateConfig = true) }
+        viewModelScope.launch {
+            val result = firestore.saveAppDownloadsAndroidUpdate(
+                androidUrl = cleanUrl,
+                androidVersion = cleanVersion,
+                androidFileSize = cleanSize,
+            )
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isSavingUpdateConfig = false,
+                        updatePopupDismissed = false,
+                    )
+                }
+                checkForUpdates(silent = true)
+                showToast(
+                    tr(
+                        lang,
+                        "Link update berhasil disimpan!",
+                        "Update link saved!",
+                    ),
+                )
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSavingUpdateConfig = false) }
+                showToast(
+                    err.localizedMessage ?: tr(
+                        lang,
+                        "Gagal menyimpan link update.",
+                        "Failed to save update link.",
+                    ),
+                )
+            }
+        }
+    }
+
     fun checkForUpdates(silent: Boolean = false) {
         if (_uiState.value.isCheckingUpdate) return
         val lang = _uiState.value.lang
+        val hadUpdateBefore = _uiState.value.updateInfo?.hasUpdate == true
         _uiState.update { it.copy(isCheckingUpdate = true) }
         viewModelScope.launch {
             val info = UpdateChecker.checkForUpdates(
@@ -1582,20 +1980,21 @@ class MeetingViewModel @JvmOverloads constructor(
                 it.copy(
                     updateInfo = info,
                     isCheckingUpdate = false,
+                    updatePopupDismissed = if (!hadUpdateBefore && info.hasUpdate) false else it.updatePopupDismissed,
                 )
             }
             if (!silent) {
                 val msg = when {
                     info.hasUpdate -> tr(
                         lang,
-                        "Versi baru v${info.latestVersion} tersedia!",
-                        "New version v${info.latestVersion} is available!",
+                        "Update v${info.latestVersion} tersedia — unduh di menu Profil.",
+                        "Update v${info.latestVersion} available — download in Profile menu.",
                     )
                     info.error != null -> info.error
                     else -> tr(
                         lang,
-                        "Aplikasi sudah versi terbaru (v${BuildConfig.VERSION_NAME}).",
-                        "App is up to date (v${BuildConfig.VERSION_NAME}).",
+                        "Belum ada update baru (v${BuildConfig.VERSION_NAME}).",
+                        "No new updates yet (v${BuildConfig.VERSION_NAME}).",
                     )
                 }
                 showToast(msg)
@@ -1604,14 +2003,25 @@ class MeetingViewModel @JvmOverloads constructor(
     }
 
     fun openUpdateDownload(context: Context) {
-        val url = _uiState.value.updateInfo?.downloadUrl.orEmpty()
+        val url = _uiState.value.updateInfo?.downloadUrl.orEmpty().trim()
+        val lang = _uiState.value.lang
+        if (url.isBlank()) {
+            showToast(
+                tr(
+                    lang,
+                    "Link unduhan belum diatur oleh admin.",
+                    "Download link has not been set by admin yet.",
+                ),
+            )
+            return
+        }
         val opened = UpdateChecker.openUpdateUrl(context, url)
         if (!opened) {
             showToast(
                 tr(
-                    _uiState.value.lang,
-                    "Gagal membuka tautan pembaruan.",
-                    "Unable to open update link.",
+                    lang,
+                    "Link unduhan belum diatur oleh admin.",
+                    "Download link has not been set by admin yet.",
                 ),
             )
         }
@@ -1832,6 +2242,7 @@ class MeetingViewModel @JvmOverloads constructor(
         autoMediaRefreshJob?.cancel()
         autoMediaRefreshJob = null
         serverConnectJob?.cancel()
+        MeetingAudioService.stop(getApplication())
         networkClient.disconnect()
         recorder.release()
         recordTimerJob?.cancel()

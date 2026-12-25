@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
@@ -37,8 +38,11 @@ import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -102,10 +107,15 @@ fun MeetingSideSheet(
     onShareRecording: (RecordedClip) -> Unit,
     onOpenRecording: (RecordedClip) -> Unit,
     onDeleteRecording: (String) -> Unit,
+    onRenameSelf: (String) -> Unit,
+    onHostMutePeer: (String) -> Unit,
+    onHostDisableCamPeer: (String) -> Unit,
 ) {
     if (state.sideTab == SidePanelTab.NONE) return
     val lang = state.lang
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember(state.displayName) { mutableStateOf(state.displayName.take(40)) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -194,14 +204,16 @@ fun MeetingSideSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(state.participants, key = { it.id }) { p ->
+                            val canModerate = (state.isLocalHost || state.isCreatorOfCurrentRoom) && !p.isLocal
+                            var selfMenuOpen by remember(p.id) { mutableStateOf(false) }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(12.dp),
+                                    .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -244,18 +256,77 @@ fun MeetingSideSheet(
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
-                                Icon(
-                                    imageVector = if (p.micOn) Icons.Outlined.Mic else Icons.Outlined.MicOff,
-                                    contentDescription = null,
-                                    tint = if (p.micOn) ZiiEmerald else ZiiRed,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Icon(
-                                    imageVector = if (p.camOn) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
-                                    contentDescription = null,
-                                    tint = if (p.camOn) ZiiPurple else ZiiRed,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                if (canModerate) {
+                                    IconButton(
+                                        onClick = { if (p.micOn) onHostMutePeer(p.id) },
+                                        enabled = p.micOn,
+                                        modifier = Modifier.testTag("host_mute_peer_${p.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (p.micOn) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                            contentDescription = if (p.micOn) tr(lang, "Bisukan mikrofon", "Mute microphone") else tr(lang, "Mikrofon mati", "Mic muted"),
+                                            tint = if (p.micOn) ZiiEmerald else ZiiRed,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { if (p.camOn) onHostDisableCamPeer(p.id) },
+                                        enabled = p.camOn,
+                                        modifier = Modifier.testTag("host_cam_off_peer_${p.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (p.camOn) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
+                                            contentDescription = if (p.camOn) tr(lang, "Matikan kamera", "Turn off camera") else tr(lang, "Kamera mati", "Camera off"),
+                                            tint = if (p.camOn) ZiiPurple else ZiiRed,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = if (p.micOn) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                        contentDescription = null,
+                                        tint = if (p.micOn) ZiiEmerald else ZiiRed,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = if (p.camOn) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
+                                        contentDescription = null,
+                                        tint = if (p.camOn) ZiiPurple else ZiiRed,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                if (p.isLocal) {
+                                    Box {
+                                        IconButton(
+                                            onClick = { selfMenuOpen = true },
+                                            modifier = Modifier.testTag("self_participant_menu_button"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.MoreVert,
+                                                contentDescription = tr(lang, "Menu peserta", "Participant menu"),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = selfMenuOpen,
+                                            onDismissRequest = { selfMenuOpen = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text(tr(lang, "Rename", "Rename")) },
+                                                onClick = {
+                                                    selfMenuOpen = false
+                                                    renameDraft = state.displayName.take(40)
+                                                    showRenameDialog = true
+                                                },
+                                                modifier = Modifier.testTag("self_rename_menu_item"),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(6.dp))
+                                }
                             }
                         }
                     }
@@ -606,6 +677,51 @@ fun MeetingSideSheet(
                 SidePanelTab.NONE -> Unit
             }
         }
+    }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text(tr(lang, "Ubah Nama (Rename)", "Rename")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it.take(40) },
+                        label = { Text(tr(lang, "Nama tampilan", "Display name")) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                        supportingText = { Text("${renameDraft.length}/40") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("rename_dialog_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = renameDraft.trim().take(40)
+                        if (clean.isNotEmpty()) {
+                            onRenameSelf(clean)
+                            showRenameDialog = false
+                        }
+                    },
+                    enabled = renameDraft.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                    modifier = Modifier.testTag("rename_dialog_save_button"),
+                ) {
+                    Text(tr(lang, "Simpan", "Save"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text(tr(lang, "Batal", "Cancel"))
+                }
+            },
+        )
     }
 }
 
