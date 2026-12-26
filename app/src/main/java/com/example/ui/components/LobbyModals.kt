@@ -77,6 +77,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -85,6 +86,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -862,6 +865,47 @@ private fun JoinMeetingContent(
     val lang = state.lang
     var nameError by remember { mutableStateOf<String?>(null) }
     var roomError by remember { mutableStateOf<String?>(null) }
+    val nameFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(state.shouldFocusJoinName) {
+        if (state.shouldFocusJoinName) {
+            runCatching { nameFocusRequester.requestFocus() }
+        }
+    }
+
+    if (state.pendingInviteRoomCode != null &&
+        (state.meetingTitle.isNotBlank() || state.scheduledAt != null)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = ZiiTealSoft,
+            border = BorderStroke(1.dp, ZiiTeal.copy(alpha = 0.35f)),
+            modifier = Modifier.testTag("join_invite_summary_card"),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (state.meetingTitle.isNotBlank()) {
+                    Text(
+                        text = state.meetingTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZiiTealDark,
+                    )
+                }
+                state.scheduledAt?.let { startMs ->
+                    Text(
+                        text = formatScheduleRange(startMs, state.scheduledEndAt, lang),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ZiiTealDark.copy(alpha = 0.85f),
+                    )
+                }
+            }
+        }
+    }
 
     CameraPreviewCard(
         state = state,
@@ -893,6 +937,7 @@ private fun JoinMeetingContent(
             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiTealDark),
             modifier = Modifier
                 .fillMaxWidth()
+                .focusRequester(nameFocusRequester)
                 .testTag("join_meeting_name_input"),
         )
         nameError?.let {

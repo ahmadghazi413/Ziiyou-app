@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -13,9 +15,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -91,6 +95,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -112,12 +117,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.example.R
 import com.example.model.AnnotationStroke
@@ -198,6 +205,21 @@ fun MeetingRoomScreen(
 ) {
     val lang = state.lang
     val isSpeaking = state.micOn && hasMicPermission && micLevel > 0.14f
+    var dismissConnectingOverlay by remember(state.roomCode) { mutableStateOf(false) }
+    var slowConnectingRevealed by remember(state.roomCode) { mutableStateOf(false) }
+
+    LaunchedEffect(state.connectionMode) {
+        if (state.connectionMode != ServerConnectionMode.CONNECTING) {
+            dismissConnectingOverlay = false
+            slowConnectingRevealed = false
+        } else {
+            slowConnectingRevealed = false
+            delay(6_000L)
+            if (state.connectionMode == ServerConnectionMode.CONNECTING) {
+                slowConnectingRevealed = true
+            }
+        }
+    }
 
     BackHandler {
         onOpenEndDialog()
@@ -418,7 +440,12 @@ fun MeetingRoomScreen(
                                         )
                                     }
                                 }
-                                IconButton(onClick = onReconnectServer) {
+                                IconButton(
+                                    onClick = {
+                                        dismissConnectingOverlay = false
+                                        onReconnectServer()
+                                    },
+                                ) {
                                     Icon(
                                         imageVector = Icons.Outlined.Refresh,
                                         contentDescription = tr(lang, "Hubungkan ulang", "Reconnect"),
@@ -1643,6 +1670,185 @@ fun MeetingRoomScreen(
                                             Box(Modifier.width(3.dp).height(5.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
                                             Box(Modifier.width(3.dp).height(8.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
                                             Box(Modifier.width(3.dp).height(11.dp).background(ZiiMint, RoundedCornerShape(1.dp)))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Inline reconnect banner when server connection drops or fails
+                    if (state.connectionMode == ServerConnectionMode.ERROR ||
+                        state.connectionMode == ServerConnectionMode.OFFLINE
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .widthIn(max = 460.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xEC1E293B),
+                            border = BorderStroke(1.dp, ZiiAmber.copy(alpha = 0.65f)),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.WarningAmber,
+                                    contentDescription = null,
+                                    tint = ZiiAmber,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tr(lang, "Belum terhubung ke server", "Not connected to server"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                    )
+                                    val subtitle = state.connectionDetail.trim()
+                                    if (subtitle.isNotEmpty()) {
+                                        Text(
+                                            text = subtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFCBD5E1),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        dismissConnectingOverlay = false
+                                        onReconnectServer()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("reconnect_server_banner_button"),
+                                ) {
+                                    Text(
+                                        text = tr(lang, "Hubungkan Ulang", "Reconnect"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Brief server-connecting loading overlay so users never join disconnected
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.connectionMode == ServerConnectionMode.CONNECTING && !dismissConnectingOverlay,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(16.dp)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xD90F172A)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color(0xF51E293B),
+                                border = BorderStroke(1.dp, ZiiPurple.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .padding(horizontal = 24.dp)
+                                    .widthIn(max = 360.dp)
+                                    .testTag("room_server_connecting_overlay"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = ZiiPurple,
+                                        trackColor = Color(0x33FFFFFF),
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(34.dp),
+                                    )
+                                    Text(
+                                        text = tr(
+                                            lang,
+                                            "Menghubungkan ke server rapat...",
+                                            "Connecting to meeting server...",
+                                        ),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    val detailText = state.connectionDetail.ifBlank {
+                                        tr(
+                                            lang,
+                                            "Memastikan koneksi suara & video siap.",
+                                            "Preparing audio & video connection.",
+                                        )
+                                    }
+                                    Text(
+                                        text = detailText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFCBD5E1),
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (slowConnectingRevealed) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { dismissConnectingOverlay = true },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, Color(0x4DFFFFFF)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("dismiss_connecting_overlay_button"),
+                                            ) {
+                                                Text(
+                                                    text = tr(lang, "Masuk Dulu", "Enter Now"),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    slowConnectingRevealed = false
+                                                    onReconnectServer()
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("retry_connecting_overlay_button"),
+                                            ) {
+                                                Text(
+                                                    text = tr(lang, "Coba Lagi", "Retry"),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                )
+                                            }
                                         }
                                     }
                                 }

@@ -1,0 +1,23 @@
+Tambahkan dukungan Deep Link / App Link pada aplikasi Android native Zii You! agar ketika pengguna mengklik link undangan rapat (https://ziiyou.web.id/?room=...#pwd=...), Android menampilkan pilihan "Buka dengan Chrome atau Zii You!" lalu otomatis mengisi kode & password dan langsung masuk ke rapat:
+
+1. AndroidManifest.xml (pada Activity utama / launcher):
+   - Setel `android:launchMode="singleTask"` agar saat aplikasi sudah terbuka tidak menumpuk layar baru.
+   - Tambahkan `<intent-filter>` (TANPA `android:autoVerify="true"` jika ingin Android selalu memunculkan dialog pilihan "Buka dengan Chrome atau Zii You!"; tambahkan `android:autoVerify="true"` hanya jika ingin otomatis membuka Zii You! tanpa pilihan):
+     - Action: `android.intent.action.VIEW`
+     - Category: `DEFAULT` dan `BROWSABLE`
+     - Data: `android:scheme="https"` dan `android:host="ziiyou.web.id"` (sertakan juga host tambahan jika ada, serta `<data android:scheme="ziiyou" />` untuk custom scheme).
+
+2. Penanganan Intent masuk (`onCreate` dan `onNewIntent`):
+   - Pastikan kedua callback memanggil fungsi `handleIncomingInviteUri(intent?.data)`.
+   - Validasi host harus cocok (`ziiyou.web.id` atau scheme `ziiyou`), lalu parse parameter undangan:
+     - `room` → `roomCode` (wajib, minimal 3 karakter, format huruf kecil/angka/`-`/`_`).
+     - `title` → `meetingTitle` (opsional).
+     - `sched`, `schedEnd` → jadwal rapat (opsional).
+     - Password dari URL fragment `#pwd=...` (atau fallback query `?pwd=...`): parse `uri.fragment` dengan `Uri.Builder().encodedQuery(uri.fragment).build().getQueryParameter("pwd")` atau `URLDecoder`, potong maks 64 karakter.
+
+3. Otomatis isi & langsung join rapat:
+   - Jika `roomCode` valid:
+     - Isi otomatis `roomCode`, `roomPassword` (jika `pwd` ada di link), dan `meetingTitle`.
+     - Jika nama peserta sudah tersedia (dari akun login Google atau nama yang tersimpan di SharedPreferences), langsung panggil fungsi masuk rapat secara otomatis (auto-join ke ruangan tersebut).
+     - Jika nama peserta belum pernah diisi, arahkan langsung ke layar Gabung Rapat dengan `roomCode` dan `roomPassword` sudah terisi otomatis, fokuskan ke kolom Nama agar pengguna tinggal ketik nama lalu klik Gabung.
+   - Jangan simpan atau tampilkan potongan `#pwd=...` ke log debug atau riwayat URL yang terlihat saat berbagi layar.

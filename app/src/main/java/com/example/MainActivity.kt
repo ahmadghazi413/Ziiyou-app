@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -39,7 +40,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.LobbyModal
 import com.example.ui.components.BackgroundDialog
 import com.example.ui.components.LobbyModalHost
@@ -53,6 +53,7 @@ import com.example.util.observeMicLevel
 import com.example.viewmodel.MeetingViewModel
 
 class MainActivity : ComponentActivity() {
+    private val mainViewModel: MeetingViewModel by viewModels()
     private var intentModalTarget by mutableStateOf<String?>(null)
     private var intentEventNonce by mutableIntStateOf(0)
 
@@ -60,8 +61,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         intentModalTarget = intent?.getStringExtra(AppAlertNotifier.EXTRA_OPEN_MODAL)
+        if (savedInstanceState == null && intent?.data != null) {
+            mainViewModel.handleIncomingInviteUri(intent?.data)
+            intent?.data = null
+        }
         setContent {
             ZiiYouApp(
+                viewModel = mainViewModel,
                 pendingModalExtra = intentModalTarget,
                 pendingModalNonce = intentEventNonce,
                 onConsumePendingModal = { intentModalTarget = null },
@@ -77,12 +83,16 @@ class MainActivity : ComponentActivity() {
             intentModalTarget = extra
             intentEventNonce += 1
         }
+        if (intent.data != null) {
+            mainViewModel.handleIncomingInviteUri(intent.data)
+            intent.data = null
+        }
     }
 }
 
 @Composable
 private fun ZiiYouApp(
-    viewModel: MeetingViewModel = viewModel(),
+    viewModel: MeetingViewModel,
     pendingModalExtra: String? = null,
     pendingModalNonce: Int = 0,
     onConsumePendingModal: () -> Unit = {},

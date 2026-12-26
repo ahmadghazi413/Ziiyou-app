@@ -1,7 +1,9 @@
 package com.example.util
 
+import android.net.Uri
 import com.example.model.AppLang
 import java.text.SimpleDateFormat
+import java.time.Instant
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
@@ -135,4 +137,71 @@ fun formatInviteMessage(
     }
     lines.add("${if (lang == AppLang.EN) "Join Link" else "Link Gabung"}: https://ziiyou.web.id/?room=$roomCode")
     return lines.joinToString("\n")
+}
+
+data class DeepLinkInviteData(
+    val roomCode: String,
+    val title: String? = null,
+    val password: String = "",
+    val scheduledAt: Long? = null,
+    val scheduledEndAt: Long? = null,
+)
+
+private val VALID_INVITE_HOSTS = setOf("ziiyou.web.id", "www.ziiyou.web.id")
+private val ROOM_CODE_STRICT_REGEX = Regex("^[a-z0-9\\-_]{3,48}$")
+
+fun parseIncomingInviteUri(uri: Uri?): DeepLinkInviteData? {
+    if (uri == null) return null
+    val scheme = uri.scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val host = uri.host?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val isAllowedHttps = (scheme == "https" || scheme == "http") && host in VALID_INVITE_HOSTS
+    val isCustomScheme = scheme == "ziiyou"
+    if (!isAllowedHttps && !isCustomScheme) return null
+
+    val queryRoom = uri.getQueryParameter("room")?.trim().orEmpty()
+    val fallbackCustomRoom = if (queryRoom.isBlank() && isCustomScheme) {
+        uri.lastPathSegment?.trim()?.takeIf { it.isNotBlank() }
+            ?: host.takeIf { it.isNotBlank() && it !in setOf("join", "room", "open", "ziiyou.web.id") }
+            ?: ""
+    } else {
+        ""
+    }
+    val rawRoom = queryRoom.ifBlank { fallbackCustomRoom }
+    if (rawRoom.isBlank()) return null
+
+    val cleanRoom = normalizeRoomInput(rawRoom)
+    if (!ROOM_CODE_STRICT_REGEX.matches(cleanRoom)) return null
+
+    val title = uri.getQueryParameter("title")?.trim()?.take(120)?.takeIf { it.isNotEmpty() }
+    val scheduledAt = parseInviteScheduleMillis(uri.getQueryParameter("sched"))
+    val scheduledEndAt = parseInviteScheduleMillis(uri.getQueryParameter("schedEnd"))
+
+    val rawFragment = uri.encodedFragment?.trimStart('#', '?').orEmpty()
+    val fragmentPassword = if (rawFragment.isNotEmpty()) {
+        runCatching {
+            Uri.Builder().encodedQuery(rawFragment).build().getQueryParameter("pwd")
+        }.getOrNull()
+    } else {
+        null
+    }
+    val fallbackQueryPassword = uri.getQueryParameter("pwd")
+    val password = (fragmentPassword ?: fallbackQueryPassword).orEmpty().trim().take(64)
+
+    return DeepLinkInviteData(
+        roomCode = cleanRoom,
+        title = title,
+        password = password,
+        scheduledAt = scheduledAt,
+        scheduledEndAt = scheduledEndAt,
+    )
+}
+
+private fun parseInviteScheduleMillis(raw: String?): Long? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return null
+    val numeric = clean.toLongOrNull()
+    if (numeric != null && numeric > 0L) {
+        return if (numeric < 10_000_000_000L) numeric * 1000L else numeric
+    }
+    return runCatching { Instant.parse(clean).toEpochMilli() }.getOrNull()
 }

@@ -47,6 +47,7 @@ import com.example.service.MeetingAudioService
 import com.example.service.UpdateCheckJobService
 import com.example.util.AppAlertNotifier
 import com.example.util.AudioCuePlayer
+import com.example.util.DeepLinkInviteData
 import com.example.util.DocumentRenderer
 import com.example.util.GoogleSignInOutcome
 import com.example.util.MeetingRecorder
@@ -55,9 +56,11 @@ import com.example.util.UpdateChecker
 import com.example.util.attemptSilentGoogleSignIn
 import com.example.util.await
 import com.example.util.combineRoomWithPrefix
+import com.example.util.extractRoomSuffix
 import com.example.util.formatInviteMessage
 import com.example.util.generateRoomCode
 import com.example.util.generateRoomSuffix
+import com.example.util.parseIncomingInviteUri
 import com.example.util.signInWithGoogleBrowser
 import com.example.util.signInWithGoogleCredential
 import com.example.util.signOutGoogleAndFirebase
@@ -74,6 +77,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,6 +87,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 const val ADMIN_EMAIL = "ahmadghazi413@gmail.com"
 const val AUTO_MEDIA_REFRESH_INTERVAL_MS = 2L * 60L * 60L * 1000L // 2 hours (matches ziiyou.web.id)
@@ -181,6 +186,8 @@ data class ZiiYouUiState(
     val announcement: SiteAnnouncementInfo? = null,
     val announcementDismissed: Boolean = false,
     val isSavingAnnouncement: Boolean = false,
+    val pendingInviteRoomCode: String? = null,
+    val shouldFocusJoinName: Boolean = false,
 ) {
     val activeRoomNotes: List<MeetingNote>
         get() = notes.filter { it.roomCode == roomCode }
@@ -254,6 +261,8 @@ class MeetingViewModel @JvmOverloads constructor(
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var lastAlertCheckAtMs: Long = 0L
+    private val initialPrefsReady = CompletableDeferred<Unit>()
+    private var silentSignInJob: Job? = null
 
     private val authStateListener = FirebaseAuth.AuthStateListener { auth ->
         val user = auth.currentUser
@@ -301,6 +310,7 @@ class MeetingViewModel @JvmOverloads constructor(
                     recordings = prefs.recordings,
                 )
             }
+            initialPrefsReady.complete(Unit)
             if (prefs.notificationsEnabled) {
                 UpdateCheckJobService.schedule(getApplication())
             } else {
@@ -979,7 +989,12 @@ class MeetingViewModel @JvmOverloads constructor(
     }
 
     fun closeModal() {
-        _uiState.update { it.copy(activeModal = LobbyModal.NONE) }
+        _uiState.update {
+            it.copy(
+                activeModal = LobbyModal.NONE,
+                shouldFocusJoinName = false,
+            )
+        }
     }
 
     fun toggleCam() {
@@ -1490,35 +1505,54 @@ class MeetingViewModel @JvmOverloads constructor(
     }
 
     fun reconnectToServer() {
+        _uiState.update {
+            it.copy(
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ulang ke server...", "Reconnecting to server..."),
+            )
+        }
         connectCurrentRoomToServer()
     }
 
     private fun connectCurrentRoomToServer() {
         serverConnectJob?.cancel()
+        _uiState.update {
+            if (!it.joined) it
+            else it.copy(
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ke server...", "Connecting to server..."),
+            )
+        }
         serverConnectJob = viewModelScope.launch {
             val state = _uiState.value
             if (!state.joined) return@launch
             val idToken = runCatching {
-                firebaseAuth.currentUser?.getIdToken(false)?.await()?.token
+                withTimeoutOrNull(2_500L) {
+                    firebaseAuth.currentUser?.getIdToken(false)?.await()?.token
+                }
             }.getOrNull()
             if (domainTransitionCache == null) {
-                domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
+                domainTransitionCache = runCatching {
+                    withTimeoutOrNull(2_000L) { firestore.getDomainTransitionHost() }
+                }.getOrNull()
             }
+            val latest = _uiState.value
+            if (!latest.joined) return@launch
             networkClient.connectToRoom(
                 serverUrl = DEFAULT_SERVER_URL,
                 domainTransitionHost = domainTransitionCache,
-                roomCode = state.roomCode,
-                displayName = state.displayName.trim().ifEmpty { tr(state.lang, "Peserta", "Participant") },
-                localPeerId = state.localPeerId,
-                password = state.roomPassword,
+                roomCode = latest.roomCode,
+                displayName = latest.displayName.trim().ifEmpty { tr(latest.lang, "Peserta", "Participant") },
+                localPeerId = latest.localPeerId,
+                password = latest.roomPassword,
                 firebaseIdToken = idToken,
                 firestore = firestore,
-                camOn = state.camOn,
-                micOn = state.micOn,
-                screenSharing = state.sharedMedia != null,
-                handRaised = state.handRaised,
-                isCreator = state.meetings.any {
-                    it.roomCode == state.roomCode &&
+                camOn = latest.camOn,
+                micOn = latest.micOn,
+                screenSharing = latest.sharedMedia != null,
+                handRaised = latest.handRaised,
+                isCreator = latest.meetings.any {
+                    it.roomCode == latest.roomCode &&
                         (firebaseAuth.currentUser?.uid?.isNotBlank() == true) &&
                         it.ownerId == firebaseAuth.currentUser?.uid
                 },
@@ -1553,6 +1587,8 @@ class MeetingViewModel @JvmOverloads constructor(
                 scheduledAt = null,
                 scheduledEndAt = null,
                 joined = true,
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ke server...", "Connecting to server..."),
                 activeModal = LobbyModal.NONE,
                 sideTab = SidePanelTab.NONE,
                 messages = emptyList(),
@@ -1570,20 +1606,137 @@ class MeetingViewModel @JvmOverloads constructor(
         }
     }
 
+    fun handleIncomingInviteUri(uri: Uri?) {
+        val parsed = parseIncomingInviteUri(uri) ?: return
+        viewModelScope.launch {
+            initialPrefsReady.await()
+            if (_uiState.value.displayName.isBlank() && firebaseAuth.currentUser == null) {
+                silentSignInJob?.let { job ->
+                    withTimeoutOrNull(1200L) { job.join() }
+                }
+            }
+            val currentState = _uiState.value
+            if (currentState.joined) {
+                if (currentState.roomCode == parsed.roomCode) {
+                    showToast(
+                        tr(
+                            currentState.lang,
+                            "Anda sudah berada di ruang ${parsed.roomCode}.",
+                            "You are already in room ${parsed.roomCode}.",
+                        ),
+                    )
+                    return@launch
+                }
+                leaveRoom(endForAll = false)
+            }
+            val refreshed = _uiState.value
+            val resolvedName = refreshed.displayName.trim()
+                .ifBlank { firebaseAuth.currentUser?.displayName?.trim().orEmpty() }
+                .ifBlank { refreshed.currentUser?.displayName?.trim().orEmpty() }
+            if (resolvedName.isNotBlank() && refreshed.displayName != resolvedName) {
+                _uiState.update { it.copy(displayName = resolvedName) }
+            }
+            if (resolvedName.isNotBlank()) {
+                joinMeetingFromInvite(parsed)
+            } else {
+                _uiState.update { state ->
+                    state.copy(
+                        roomCode = parsed.roomCode,
+                        joinSuffix = extractRoomSuffix(parsed.roomCode),
+                        pendingInviteRoomCode = parsed.roomCode,
+                        roomPassword = parsed.password,
+                        meetingTitle = parsed.title ?: "",
+                        scheduledAt = parsed.scheduledAt,
+                        scheduledEndAt = parsed.scheduledEndAt,
+                        activeModal = LobbyModal.JOIN,
+                        shouldFocusJoinName = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun joinMeetingFromInvite(invite: DeepLinkInviteData) {
+        val state = _uiState.value
+        val existing = state.meetings.firstOrNull { it.roomCode == invite.roomCode }
+        val resolvedTitle = invite.title
+            ?: existing?.title?.takeIf { it.isNotBlank() }
+            ?: "${tr(state.lang, "Rapat", "Meeting")} ${invite.roomCode}"
+        val resolvedSched = invite.scheduledAt ?: existing?.scheduledAt
+        val resolvedSchedEnd = invite.scheduledEndAt ?: existing?.scheduledEndAt
+        _uiState.update {
+            it.copy(
+                activeMeetingId = existing?.id,
+                roomCode = invite.roomCode,
+                joinSuffix = extractRoomSuffix(invite.roomCode),
+                pendingInviteRoomCode = null,
+                shouldFocusJoinName = false,
+                meetingTitle = resolvedTitle,
+                roomPassword = invite.password,
+                scheduledAt = resolvedSched,
+                scheduledEndAt = resolvedSchedEnd,
+                joined = true,
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ke server...", "Connecting to server..."),
+                activeModal = LobbyModal.NONE,
+                sideTab = SidePanelTab.NONE,
+                messages = emptyList(),
+            )
+        }
+        MeetingAudioService.start(getApplication(), invite.roomCode)
+        connectCurrentRoomToServer()
+        viewModelScope.launch {
+            val remoteRecord = if (firebaseAuth.currentUser?.isEmailVerified == true) {
+                firestore.findMeetingByRoomCode(invite.roomCode)
+            } else {
+                null
+            }
+            val resolvedRecord = remoteRecord ?: existing
+            if (resolvedRecord != null) {
+                _uiState.update { current ->
+                    if (current.roomCode != invite.roomCode) current
+                    else current.copy(
+                        activeMeetingId = resolvedRecord.id,
+                        meetingTitle = invite.title ?: resolvedRecord.title.ifBlank { current.meetingTitle },
+                        scheduledAt = invite.scheduledAt ?: resolvedRecord.scheduledAt,
+                        scheduledEndAt = invite.scheduledEndAt ?: resolvedRecord.scheduledEndAt,
+                    )
+                }
+                startNotesListener(resolvedRecord.id, invite.roomCode)
+            }
+        }
+    }
+
     fun joinMeetingBySuffix(suffix: String) {
         val state = _uiState.value
-        val cleanCode = combineRoomWithPrefix(suffix)
-        if (cleanCode.length < 10) return
+        val cleanSuffix = extractRoomSuffix(suffix)
+        val pendingInviteCode = state.pendingInviteRoomCode
+        val cleanCode = if (!pendingInviteCode.isNullOrBlank() &&
+            extractRoomSuffix(pendingInviteCode) == cleanSuffix
+        ) {
+            pendingInviteCode
+        } else {
+            combineRoomWithPrefix(cleanSuffix)
+        }
+        if (cleanCode.length < 3) return
         val existing = state.meetings.firstOrNull { it.roomCode == cleanCode }
-        val title = existing?.title ?: "${tr(state.lang, "Rapat", "Meeting")} $cleanCode"
+        val title = state.meetingTitle.trim().ifBlank {
+            existing?.title ?: "${tr(state.lang, "Rapat", "Meeting")} $cleanCode"
+        }
+        val scheduledAt = state.scheduledAt ?: existing?.scheduledAt
+        val scheduledEndAt = state.scheduledEndAt ?: existing?.scheduledEndAt
         _uiState.update {
             it.copy(
                 activeMeetingId = existing?.id,
                 roomCode = cleanCode,
+                pendingInviteRoomCode = null,
+                shouldFocusJoinName = false,
                 meetingTitle = title,
-                scheduledAt = existing?.scheduledAt,
-                scheduledEndAt = existing?.scheduledEndAt,
+                scheduledAt = scheduledAt,
+                scheduledEndAt = scheduledEndAt,
                 joined = true,
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ke server...", "Connecting to server..."),
                 activeModal = LobbyModal.NONE,
                 sideTab = SidePanelTab.NONE,
                 messages = emptyList(),
@@ -1603,9 +1756,9 @@ class MeetingViewModel @JvmOverloads constructor(
                     if (current.roomCode != cleanCode) current
                     else current.copy(
                         activeMeetingId = resolvedRecord.id,
-                        meetingTitle = resolvedRecord.title.ifBlank { current.meetingTitle },
-                        scheduledAt = resolvedRecord.scheduledAt,
-                        scheduledEndAt = resolvedRecord.scheduledEndAt,
+                        meetingTitle = current.meetingTitle.ifBlank { resolvedRecord.title },
+                        scheduledAt = current.scheduledAt ?: resolvedRecord.scheduledAt,
+                        scheduledEndAt = current.scheduledEndAt ?: resolvedRecord.scheduledEndAt,
                     )
                 }
                 startNotesListener(resolvedRecord.id, cleanCode)
@@ -1643,6 +1796,8 @@ class MeetingViewModel @JvmOverloads constructor(
                 scheduledAt = activeRecord.scheduledAt,
                 scheduledEndAt = activeRecord.scheduledEndAt,
                 joined = true,
+                connectionMode = ServerConnectionMode.CONNECTING,
+                connectionDetail = tr(it.lang, "Menghubungkan ke server...", "Connecting to server..."),
                 activeModal = LobbyModal.NONE,
                 sideTab = SidePanelTab.NONE,
                 messages = emptyList(),
@@ -2516,7 +2671,8 @@ class MeetingViewModel @JvmOverloads constructor(
 
     fun tryAutoSignIn(context: Context) {
         if (firebaseAuth.currentUser != null) return
-        viewModelScope.launch {
+        if (silentSignInJob?.isActive == true) return
+        silentSignInJob = viewModelScope.launch {
             try {
                 attemptSilentGoogleSignIn(context)
             } catch (e: CancellationException) {

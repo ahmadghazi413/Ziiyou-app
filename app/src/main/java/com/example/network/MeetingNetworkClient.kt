@@ -198,6 +198,7 @@ class MeetingNetworkClient(context: Context) {
     private var roomEventJob: Job? = null
     private var heartbeatJob: Job? = null
     private var audioWatchdogJob: Job? = null
+    private var roomStateTimeoutJob: Job? = null
     private var liveKitConnectJob: Job? = null
     private var cloudflareConnectJob: Job? = null
     private var activeWebSocket: WebSocket? = null
@@ -219,8 +220,11 @@ class MeetingNetworkClient(context: Context) {
 
     @Volatile
     private var assignedRoomProvider: SfuProvider? = null
+    @Volatile
+    private var roomStateReceived: Boolean = false
     private val cfTrackDirectory = LinkedHashMap<String, CloudflareTrackMeta>()
     private var liveKitRetryAttempt: Int = 0
+    private var cloudflareRetryAttempt: Int = 0
     private val wsPeerMap = LinkedHashMap<String, Participant>()
     private var lastReportedLocalMicDead: Boolean = false
     private var lastReportedLocalCamDead: Boolean = false
@@ -609,111 +613,166 @@ class MeetingNetworkClient(context: Context) {
         lastVisiblePeersKey = ""
         sfuEnabledInRoom = false
         liveKitRetryAttempt = 0
+        cloudflareRetryAttempt = 0
+        roomStateReceived = false
 
         _connectionMode.value = ServerConnectionMode.CONNECTING
         _activeServerHost.value = DEFAULT_SERVER_URL
         _connectionDetail.value = "Menghubungkan ke server..."
 
-        // Always refresh live SFU/TURN state in background when connecting if cache is empty
+        // Refresh live server/TURN config quickly if cache is empty without blocking join on slow networks.
         if (cachedTurnConfigs.isEmpty() || cachedLiveKitUrl.isBlank()) {
-            runCatching { refreshLiveKitAndTurn(firestore, firebaseIdToken) }
+            runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                    refreshLiveKitAndTurn(firestore, firebaseIdToken)
+                }
+            }
         }
         if (mySession != sessionNonce) return
 
         val wsUrl = DEFAULT_SERVER_URL.replaceFirst("https://", "wss://") + "/ws"
-        val req = Request.Builder().url(wsUrl).build()
+        val joinPayload = JSONObject().apply {
+            put("type", "room:join")
+            put("roomId", roomCode)
+            put("password", password)
+            put("peerId", localPeerId)
+            put("name", displayName)
+            put("camOn", camOn)
+            put("micOn", micOn)
+            put("screenSharing", screenSharing)
+            put("handRaised", handRaised)
+            put("networkQuality", networkQualityToWire(currentQuality))
+            put("isCreator", isCreator)
+            put("userUid", userUid)
+        }
 
-        val opened = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            var settled = false
-            val ws = httpClient.newWebSocket(
-                req,
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        if (mySession != sessionNonce) {
-                            webSocket.close(1000, "Stale session")
-                            if (!settled && cont.isActive) {
-                                settled = true
-                                cont.resumeWith(Result.success(false))
-                            }
-                            return
-                        }
-                        activeWebSocket = webSocket
-                        _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                        _connectionDetail.value = "Tersambung ke server — meminta izin ruangan..."
-
-                        val joinPayload = JSONObject().apply {
-                            put("type", "room:join")
-                            put("roomId", roomCode)
-                            put("password", password)
-                            put("peerId", localPeerId)
-                            put("name", displayName)
-                            put("camOn", camOn)
-                            put("micOn", micOn)
-                            put("screenSharing", screenSharing)
-                            put("handRaised", handRaised)
-                            put("networkQuality", networkQualityToWire(currentQuality))
-                            put("isCreator", isCreator)
-                            put("userUid", userUid)
-                        }
-                        webSocket.send(joinPayload.toString())
-                        startHeartbeat(mySession, webSocket)
-                        startAudioWatchdog(mySession)
-
-                        if (!settled && cont.isActive) {
-                            settled = true
-                            cont.resumeWith(Result.success(true))
-                        }
-                    }
-
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        if (mySession != sessionNonce || activeWebSocket !== webSocket) return
-                        handleWebSocketMessage(mySession, text)
-                    }
-
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        Log.w(TAG, "WebSocket failed ($wsUrl): ${t.message}")
-                        if (mySession != sessionNonce) {
-                            if (!settled && cont.isActive) {
-                                settled = true
-                                cont.resumeWith(Result.success(false))
-                            }
-                            return
-                        }
-                        if (!settled && cont.isActive) {
-                            settled = true
-                            cont.resumeWith(Result.success(false))
-                        }
-                        if (activeWebSocket === webSocket || activeWebSocket == null) {
-                            heartbeatJob?.cancel()
-                            heartbeatJob = null
-                            activeWebSocket = null
-                            _connectionMode.value = ServerConnectionMode.ERROR
-                            _connectionDetail.value = t.localizedMessage
-                                ?: "Gagal terhubung ke server ziiyou.web.id"
-                        }
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (mySession == sessionNonce && activeWebSocket === webSocket) {
-                            heartbeatJob?.cancel()
-                            heartbeatJob = null
-                            activeWebSocket = null
-                            if (_liveKitRoom.value == null && _connectionMode.value != ServerConnectionMode.ERROR) {
-                                _connectionMode.value = ServerConnectionMode.OFFLINE
-                                _connectionDetail.value = reason.ifBlank { "Koneksi ke server ditutup" }
-                            }
-                        }
-                    }
-                },
-            )
-            cont.invokeOnCancellation {
-                if (!settled) ws.cancel()
+        var opened = false
+        val maxWsAttempts = 3
+        for (attempt in 1..maxWsAttempts) {
+            if (mySession != sessionNonce) return
+            if (attempt > 1) {
+                _connectionMode.value = ServerConnectionMode.CONNECTING
+                _connectionDetail.value = "Menghubungkan ulang ke server ($attempt/$maxWsAttempts)..."
+                delay(900L * (attempt - 1))
+                if (mySession != sessionNonce) return
             }
+            opened = openWebSocketOnce(mySession, wsUrl, joinPayload)
+            if (opened) break
         }
 
         if (!opened && mySession == sessionNonce && _connectionMode.value != ServerConnectionMode.ERROR) {
             _connectionMode.value = ServerConnectionMode.ERROR
             _connectionDetail.value = "Tidak dapat terhubung ke server ziiyou.web.id"
+        }
+    }
+
+    private suspend fun openWebSocketOnce(
+        mySession: Long,
+        wsUrl: String,
+        joinPayload: JSONObject,
+    ): Boolean = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        val req = Request.Builder().url(wsUrl).build()
+        var settled = false
+        val ws = httpClient.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (mySession != sessionNonce) {
+                        webSocket.close(1000, "Stale session")
+                        if (!settled && cont.isActive) {
+                            settled = true
+                            cont.resumeWith(Result.success(false))
+                        }
+                        return
+                    }
+                    activeWebSocket = webSocket
+                    // Stay in CONNECTING until room:state arrives and media server connects.
+                    _connectionMode.value = ServerConnectionMode.CONNECTING
+                    _connectionDetail.value = "Menyiapkan koneksi ruangan..."
+
+                    webSocket.send(joinPayload.toString())
+                    startHeartbeat(mySession, webSocket)
+                    startAudioWatchdog(mySession)
+                    startRoomStateWatchdog(mySession, webSocket, joinPayload)
+
+                    if (!settled && cont.isActive) {
+                        settled = true
+                        cont.resumeWith(Result.success(true))
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (mySession != sessionNonce || activeWebSocket !== webSocket) return
+                    handleWebSocketMessage(mySession, text)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Log.w(TAG, "WebSocket failed ($wsUrl): ${t.message}")
+                    if (mySession != sessionNonce) {
+                        if (!settled && cont.isActive) {
+                            settled = true
+                            cont.resumeWith(Result.success(false))
+                        }
+                        return
+                    }
+                    val hadOpenedBeforeFailure = settled
+                    if (!settled && cont.isActive) {
+                        settled = true
+                        cont.resumeWith(Result.success(false))
+                    }
+                    if (hadOpenedBeforeFailure && (activeWebSocket === webSocket || activeWebSocket == null)) {
+                        heartbeatJob?.cancel()
+                        heartbeatJob = null
+                        roomStateTimeoutJob?.cancel()
+                        roomStateTimeoutJob = null
+                        activeWebSocket = null
+                        _connectionMode.value = ServerConnectionMode.ERROR
+                        _connectionDetail.value = t.localizedMessage
+                            ?: "Gagal terhubung ke server ziiyou.web.id"
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (mySession == sessionNonce && activeWebSocket === webSocket) {
+                        heartbeatJob?.cancel()
+                        heartbeatJob = null
+                        roomStateTimeoutJob?.cancel()
+                        roomStateTimeoutJob = null
+                        activeWebSocket = null
+                        if (_liveKitRoom.value == null &&
+                            !cloudflareSfuClient.isActive() &&
+                            _connectionMode.value != ServerConnectionMode.ERROR
+                        ) {
+                            _connectionMode.value = ServerConnectionMode.OFFLINE
+                            _connectionDetail.value = reason.ifBlank { "Koneksi ke server ditutup" }
+                        }
+                    }
+                }
+            },
+        )
+        cont.invokeOnCancellation {
+            if (!settled) ws.cancel()
+        }
+    }
+
+    private fun startRoomStateWatchdog(
+        mySession: Long,
+        webSocket: WebSocket,
+        joinPayload: JSONObject,
+    ) {
+        roomStateTimeoutJob?.cancel()
+        roomStateTimeoutJob = scope.launch {
+            delay(4_500L)
+            if (mySession != sessionNonce || activeWebSocket !== webSocket || roomStateReceived) return@launch
+            _connectionDetail.value = "Menunggu konfirmasi server..."
+            runCatching { webSocket.send(joinPayload.toString()) }
+
+            delay(5_500L)
+            if (mySession != sessionNonce || activeWebSocket !== webSocket || roomStateReceived) return@launch
+            if (_connectionMode.value == ServerConnectionMode.CONNECTING) {
+                _connectionMode.value = ServerConnectionMode.ERROR
+                _connectionDetail.value = "Server tidak merespons. Silakan hubungkan ulang."
+            }
         }
     }
 
@@ -750,6 +809,9 @@ class MeetingNetworkClient(context: Context) {
                 activeWebSocket = null
             }
             "room:state" -> {
+                roomStateReceived = true
+                roomStateTimeoutJob?.cancel()
+                roomStateTimeoutJob = null
                 // Participants
                 wsPeerMap.clear()
                 obj.optJSONArray("participants")?.let { arr ->
@@ -859,10 +921,16 @@ class MeetingNetworkClient(context: Context) {
                         liveKitConnectJob?.cancel()
                         liveKitConnectJob = null
                         disconnectLiveKitOnly()
+                        cloudflareRetryAttempt = 0
+                        _connectionMode.value = ServerConnectionMode.CONNECTING
+                        _connectionDetail.value = "Menyiapkan saluran media..."
                         scheduleCloudflareConnect(mySession)
                     }
                     SfuProvider.LIVEKIT -> {
                         disconnectCloudflareOnly()
+                        liveKitRetryAttempt = 0
+                        _connectionMode.value = ServerConnectionMode.CONNECTING
+                        _connectionDetail.value = "Menyiapkan saluran media..."
                         scheduleLiveKitConnect(mySession)
                     }
                     SfuProvider.P2P -> {
@@ -1105,11 +1173,14 @@ class MeetingNetworkClient(context: Context) {
         }
     }
 
-    private fun scheduleCloudflareConnect(mySession: Long) {
+    private fun scheduleCloudflareConnect(mySession: Long, delayMs: Long = 0L) {
         cloudflareConnectJob?.cancel()
         cloudflareConnectJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
             if (mySession != sessionNonce || assignedRoomProvider != SfuProvider.CLOUDFLARE) return@launch
-            _connectionMode.value = ServerConnectionMode.CONNECTING
+            if (_connectionMode.value != ServerConnectionMode.CLOUDFLARE) {
+                _connectionMode.value = ServerConnectionMode.CONNECTING
+            }
             _connectionDetail.value = "Menghubungkan ke server..."
             val res = cloudflareSfuClient.connectSession(
                 roomCode = currentRoomCode,
@@ -1122,12 +1193,21 @@ class MeetingNetworkClient(context: Context) {
             )
             if (mySession != sessionNonce) return@launch
             res.onSuccess {
+                cloudflareRetryAttempt = 0
                 _connectionMode.value = ServerConnectionMode.CLOUDFLARE
                 _connectionDetail.value = "Server (ziiyou.web.id)"
             }.onFailure { err ->
-                Log.w(TAG, "Cloudflare SFU connect failed: ${err.message}")
-                _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
+                Log.w(TAG, "Cloudflare SFU connect failed (attempt $cloudflareRetryAttempt): ${err.message}")
+                if (cloudflareRetryAttempt < 4 && activeWebSocket != null && assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                    cloudflareRetryAttempt++
+                    _connectionMode.value = ServerConnectionMode.CONNECTING
+                    _connectionDetail.value = "Menyambung ulang ke server..."
+                    val backoff = (900L + cloudflareRetryAttempt * 700L).coerceAtMost(3_000L)
+                    scheduleCloudflareConnect(mySession, delayMs = backoff)
+                } else {
+                    _connectionMode.value = ServerConnectionMode.WEBSOCKET
+                    _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
+                }
             }
         }
     }
@@ -1207,10 +1287,11 @@ class MeetingNetworkClient(context: Context) {
 
     private fun retryLiveKitIfNeeded(mySession: Long, reason: String) {
         if (mySession != sessionNonce || !sfuEnabledInRoom) return
-        _connectionDetail.value = reason
-        if (liveKitRetryAttempt < 5) {
+        if (liveKitRetryAttempt < 5 && activeWebSocket != null) {
             liveKitRetryAttempt++
-            val backoff = (1200L + liveKitRetryAttempt * 900L).coerceAtMost(5000L)
+            _connectionMode.value = ServerConnectionMode.CONNECTING
+            _connectionDetail.value = reason
+            val backoff = (1000L + liveKitRetryAttempt * 800L).coerceAtMost(4_500L)
             scheduleLiveKitConnect(mySession, delayMs = backoff)
         } else {
             _connectionMode.value = ServerConnectionMode.WEBSOCKET
@@ -1310,7 +1391,16 @@ class MeetingNetworkClient(context: Context) {
                         is RoomEvent.Disconnected -> {
                             _remoteVideoSlots.value = emptyList()
                             _localVideoPublication.value = null
-                            if (activeWebSocket != null) {
+                            if (sfuEnabledInRoom &&
+                                activeWebSocket != null &&
+                                assignedRoomProvider == SfuProvider.LIVEKIT &&
+                                liveKitConnectJob?.isActive != true
+                            ) {
+                                _connectionMode.value = ServerConnectionMode.CONNECTING
+                                _connectionDetail.value = "Menyambung ulang ke server..."
+                                liveKitRetryAttempt = 0
+                                scheduleLiveKitConnect(mySession, delayMs = 800L)
+                            } else if (activeWebSocket != null) {
                                 _connectionMode.value = ServerConnectionMode.WEBSOCKET
                                 _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
                             } else {
@@ -1513,7 +1603,12 @@ class MeetingNetworkClient(context: Context) {
                         runCatching { localMicTrack.rtcTrack.setEnabled(false) }
                     }
                 } else if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
-                    cloudflareSfuClient.ensureRemoteAudioActive()
+                    if (cloudflareSfuClient.isActive()) {
+                        cloudflareSfuClient.ensureRemoteAudioActive()
+                    } else if (activeWebSocket != null && cloudflareConnectJob?.isActive != true) {
+                        cloudflareRetryAttempt = 0
+                        scheduleCloudflareConnect(mySession, delayMs = 500L)
+                    }
                 } else if (sfuEnabledInRoom && activeWebSocket != null && liveKitConnectJob?.isActive != true) {
                     // 3. Auto-recover transient WebRTC disconnects while still in the room.
                     liveKitRetryAttempt = 0
@@ -2148,6 +2243,10 @@ class MeetingNetworkClient(context: Context) {
         heartbeatJob = null
         audioWatchdogJob?.cancel()
         audioWatchdogJob = null
+        roomStateTimeoutJob?.cancel()
+        roomStateTimeoutJob = null
+        roomStateReceived = false
+        cloudflareRetryAttempt = 0
         lastReportedLocalMicDead = false
         lastReportedLocalCamDead = false
         assignedRoomProvider = null
