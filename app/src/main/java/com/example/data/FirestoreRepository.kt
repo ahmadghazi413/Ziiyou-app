@@ -3,9 +3,11 @@ package com.example.data
 import android.content.Context
 import android.util.Log
 import com.example.R
+import com.example.model.AppUpdateInfo
 import com.example.model.MeetingNote
 import com.example.model.MeetingRecord
 import com.example.model.MeetingStatus
+import com.example.model.SiteAnnouncementInfo
 import com.example.util.await
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -435,27 +437,155 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun getAppDownloadsConfig(): com.example.model.AppUpdateInfo? {
+    private fun parseAppDownloadsDoc(doc: DocumentSnapshot): AppUpdateInfo? {
+        if (!doc.exists()) return null
+        val enabled = doc.getBoolean("enabled") ?: true
+        val androidUrl = doc.getString("androidUrl")?.trim().orEmpty()
+        val androidVersion = doc.getString("androidVersion")?.trim().orEmpty()
+        val androidFileSize = doc.getString("androidFileSize")?.trim().orEmpty()
+        if (!enabled || (androidUrl.isBlank() && androidVersion.isBlank())) return null
+        return AppUpdateInfo(
+            latestVersion = androidVersion.ifBlank { "1.0.0" },
+            downloadUrl = androidUrl,
+            fileSize = androidFileSize,
+            sourceLabel = "Link Resmi Admin",
+        )
+    }
+
+    suspend fun getAppDownloadsConfig(): AppUpdateInfo? {
         val path = "appSettings/appDownloads"
         return try {
             val doc = db.collection("appSettings").document("appDownloads").get().await()
-            if (!doc.exists()) return null
-            val enabled = doc.getBoolean("enabled") ?: true
-            val androidUrl = doc.getString("androidUrl")?.trim().orEmpty()
-            val androidVersion = doc.getString("androidVersion")?.trim().orEmpty()
-            val androidFileSize = doc.getString("androidFileSize")?.trim().orEmpty()
-            if (!enabled || (androidUrl.isBlank() && androidVersion.isBlank())) return null
-            com.example.model.AppUpdateInfo(
-                latestVersion = androidVersion.ifBlank { "1.0.0" },
-                downloadUrl = androidUrl,
-                fileSize = androidFileSize,
-                sourceLabel = "Link Resmi Admin",
-            )
+            parseAppDownloadsDoc(doc)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
             null
+        }
+    }
+
+    fun observeAppDownloadsConfig(): Flow<AppUpdateInfo?> {
+        val path = "appSettings/appDownloads"
+        return db.collection("appSettings").document("appDownloads")
+            .snapshots()
+            .map { doc -> parseAppDownloadsDoc(doc) }
+            .catch { e ->
+                if (e is CancellationException) throw e
+                handleFirestoreError(e, OperationType.GET, path)
+                emit(null)
+            }
+    }
+
+    private fun parseSiteAnnouncementDoc(doc: DocumentSnapshot): SiteAnnouncementInfo? {
+        if (!doc.exists()) return null
+        val enabled = doc.getBoolean("enabled") ?: false
+        val title = doc.getString("title")?.trim().orEmpty()
+        val message = doc.getString("message")?.trim().orEmpty()
+        val buttonUrl = doc.getString("buttonUrl")?.trim().orEmpty()
+        val buttonText = doc.getString("buttonText")?.trim().orEmpty()
+        val targetSite = doc.getString("targetSite")?.trim()?.lowercase(Locale.ROOT).orEmpty().ifBlank { "both" }
+        val displayMode = doc.getString("displayMode")?.trim()?.lowercase(Locale.ROOT).orEmpty().ifBlank { "popup" }
+        val showTransitionLogo = doc.getBoolean("showTransitionLogo") ?: false
+        val transitionBadgeText = doc.getString("transitionBadgeText")?.trim().orEmpty()
+        val updatedAtMs = doc.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+        return SiteAnnouncementInfo(
+            enabled = enabled,
+            title = title,
+            message = message,
+            buttonUrl = buttonUrl,
+            buttonText = buttonText,
+            targetSite = targetSite,
+            displayMode = displayMode,
+            showTransitionLogo = showTransitionLogo,
+            transitionBadgeText = transitionBadgeText,
+            updatedAtMs = updatedAtMs,
+        )
+    }
+
+    suspend fun getSiteAnnouncement(): SiteAnnouncementInfo? {
+        val path = "appSettings/siteAnnouncement"
+        return try {
+            val doc = db.collection("appSettings").document("siteAnnouncement").get().await()
+            parseSiteAnnouncementDoc(doc)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            null
+        }
+    }
+
+    fun observeSiteAnnouncement(): Flow<SiteAnnouncementInfo?> {
+        val path = "appSettings/siteAnnouncement"
+        return db.collection("appSettings").document("siteAnnouncement")
+            .snapshots()
+            .map { doc -> parseSiteAnnouncementDoc(doc) }
+            .catch { e ->
+                if (e is CancellationException) throw e
+                handleFirestoreError(e, OperationType.GET, path)
+                emit(null)
+            }
+    }
+
+    suspend fun saveSiteAnnouncement(
+        enabled: Boolean,
+        title: String,
+        message: String,
+        buttonUrl: String = "",
+        buttonText: String = "",
+    ): Result<Unit> {
+        val path = "appSettings/siteAnnouncement"
+        return try {
+            requireVerifiedUserId()
+            check(auth.currentUser?.email?.equals("ahmadghazi413@gmail.com", ignoreCase = true) == true) {
+                "Only admin can update official announcements."
+            }
+            val cleanTitle = title.trim().take(120)
+            val cleanMessage = message.trim().take(2000)
+            val cleanButtonUrl = buttonUrl.trim().take(500)
+            val cleanButtonText = buttonText.trim().take(60)
+            if (cleanButtonUrl.isNotEmpty() &&
+                !cleanButtonUrl.startsWith("https://", ignoreCase = true) &&
+                !cleanButtonUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                return Result.failure(IllegalArgumentException("Link tombol harus diawali https:// atau http://"))
+            }
+            if (enabled && cleanTitle.isBlank() && cleanMessage.isBlank()) {
+                return Result.failure(IllegalArgumentException("Judul atau isi pengumuman tidak boleh kosong."))
+            }
+
+            val docRef = db.collection("appSettings").document("siteAnnouncement")
+            val existing = runCatching { docRef.get().await() }.getOrNull()
+            val showTransitionLogo = existing?.getBoolean("showTransitionLogo") ?: false
+            val transitionBadgeText = existing?.getString("transitionBadgeText")?.take(60).orEmpty()
+            val existingDisplayMode = existing?.getString("displayMode")?.trim()?.lowercase(Locale.ROOT)
+            val displayMode = if (existingDisplayMode == "fullscreen") "fullscreen" else "popup"
+            val existingTargetSite = existing?.getString("targetSite")?.trim()?.lowercase(Locale.ROOT)
+            val targetSite = when (existingTargetSite) {
+                "ziiyou", "both" -> existingTargetSite
+                else -> "both"
+            }
+
+            val payload = mapOf(
+                "enabled" to enabled,
+                "showTransitionLogo" to showTransitionLogo,
+                "transitionBadgeText" to transitionBadgeText,
+                "title" to cleanTitle,
+                "message" to cleanMessage,
+                "displayMode" to displayMode,
+                "targetSite" to targetSite,
+                "buttonUrl" to cleanButtonUrl,
+                "buttonText" to cleanButtonText,
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
         }
     }
 

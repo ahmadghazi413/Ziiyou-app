@@ -18,6 +18,7 @@ import com.example.model.AnnotationTool
 import com.example.model.AppLang
 import com.example.model.AppUpdateInfo
 import com.example.model.ChatMessage
+import com.example.model.CloudflareSfuAdminConfig
 import com.example.model.LiveKitTurnSyncState
 import com.example.model.LobbyModal
 import com.example.model.MeetingNote
@@ -34,13 +35,17 @@ import com.example.model.ScreenRelayFrame
 import com.example.model.ServerConnectionMode
 import com.example.model.SharedMediaItem
 import com.example.model.SidePanelTab
+import com.example.model.SiteAnnouncementInfo
 import com.example.model.TtsNotice
 import com.example.model.VirtualBgMode
 import com.example.model.VirtualBgPreset
+import com.example.network.CfRemoteVideoSlot
 import com.example.network.MeetingNetworkClient
 import com.example.network.RemoteVideoSlot
 import com.example.network.RoomNetworkEvent
 import com.example.service.MeetingAudioService
+import com.example.service.UpdateCheckJobService
+import com.example.util.AppAlertNotifier
 import com.example.util.AudioCuePlayer
 import com.example.util.DocumentRenderer
 import com.example.util.GoogleSignInOutcome
@@ -162,13 +167,20 @@ data class ZiiYouUiState(
     val activeServerHost: String = "",
     val remotePeers: List<Participant> = emptyList(),
     val remoteVideoSlots: List<RemoteVideoSlot> = emptyList(),
+    val cfRemoteVideoSlots: List<CfRemoteVideoSlot> = emptyList(),
+    val cfLocalVideoTrack: livekit.org.webrtc.VideoTrack? = null,
     val liveKitRoom: Room? = null,
     val localVideoPublication: TrackPublication? = null,
     val liveKitTurnSync: LiveKitTurnSyncState = LiveKitTurnSyncState(serverUrl = DEFAULT_SERVER_URL),
+    val cfAdminConfig: CloudflareSfuAdminConfig = CloudflareSfuAdminConfig(),
     val updateInfo: AppUpdateInfo? = null,
     val isCheckingUpdate: Boolean = false,
     val updatePopupDismissed: Boolean = false,
     val isSavingUpdateConfig: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val announcement: SiteAnnouncementInfo? = null,
+    val announcementDismissed: Boolean = false,
+    val isSavingAnnouncement: Boolean = false,
 ) {
     val activeRoomNotes: List<MeetingNote>
         get() = notes.filter { it.roomCode == roomCode }
@@ -227,6 +239,9 @@ class MeetingViewModel @JvmOverloads constructor(
     private val _uiState = MutableStateFlow(ZiiYouUiState())
     val uiState: StateFlow<ZiiYouUiState> = _uiState.asStateFlow()
 
+    val cfEglBaseContext: livekit.org.webrtc.EglBase.Context
+        get() = networkClient.cfEglBaseContext
+
     private var recordTimerJob: Job? = null
     private var toastJob: Job? = null
     private var ttsBannerJob: Job? = null
@@ -238,6 +253,7 @@ class MeetingViewModel @JvmOverloads constructor(
     private var domainTransitionCache: String? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady: Boolean = false
+    private var lastAlertCheckAtMs: Long = 0L
 
     private val authStateListener = FirebaseAuth.AuthStateListener { auth ->
         val user = auth.currentUser
@@ -279,10 +295,16 @@ class MeetingViewModel @JvmOverloads constructor(
                     currentUser = authUser,
                     mirrorSelfView = prefs.mirrorSelfView,
                     bgMirror = prefs.bgMirror,
+                    notificationsEnabled = prefs.notificationsEnabled,
                     meetings = if (state.meetings.isEmpty()) prefs.savedMeetings else state.meetings,
                     notes = if (state.notes.isEmpty()) prefs.savedNotes else state.notes,
                     recordings = prefs.recordings,
                 )
+            }
+            if (prefs.notificationsEnabled) {
+                UpdateCheckJobService.schedule(getApplication())
+            } else {
+                UpdateCheckJobService.cancel(getApplication())
             }
             if (authUser != null && observedUid != authUser.uid) {
                 onUserAuthenticated(authUser)
@@ -290,7 +312,36 @@ class MeetingViewModel @JvmOverloads constructor(
             domainTransitionCache = runCatching { firestore.getDomainTransitionHost() }.getOrNull()
             refreshLiveKitAndTurn(manual = false)
             startAutoMediaRefreshLoop()
+            observeLiveUpdateAndAnnouncement()
             checkForUpdates(silent = true)
+        }
+    }
+
+    private fun observeLiveUpdateAndAnnouncement() {
+        viewModelScope.launch {
+            firestore.observeAppDownloadsConfig()
+                .catch { /* logged inside repository */ }
+                .collect { rawInfo ->
+                    val resolved = UpdateChecker.resolve(rawInfo)
+                    val prev = _uiState.value.updateInfo
+                    val hasNewUpdate = resolved.hasUpdate &&
+                        (prev?.hasUpdate != true || prev.latestVersion != resolved.latestVersion)
+                    _uiState.update { state ->
+                        state.copy(
+                            updateInfo = resolved,
+                            updatePopupDismissed = if (hasNewUpdate) false else state.updatePopupDismissed,
+                        )
+                    }
+                    maybeDispatchAlertNotifications(updateInfo = resolved, announcement = null)
+                }
+        }
+        viewModelScope.launch {
+            firestore.observeSiteAnnouncement()
+                .catch { /* logged inside repository */ }
+                .collect { nextAnnouncement ->
+                    applyAnnouncementState(nextAnnouncement)
+                    maybeDispatchAlertNotifications(updateInfo = null, announcement = nextAnnouncement)
+                }
         }
     }
 
@@ -328,6 +379,16 @@ class MeetingViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             networkClient.remoteVideoSlots.collect { slots ->
                 _uiState.update { it.copy(remoteVideoSlots = slots) }
+            }
+        }
+        viewModelScope.launch {
+            networkClient.cfRemoteVideoSlots.collect { slots ->
+                _uiState.update { it.copy(cfRemoteVideoSlots = slots) }
+            }
+        }
+        viewModelScope.launch {
+            networkClient.cfLocalVideoTrack.collect { track ->
+                _uiState.update { it.copy(cfLocalVideoTrack = track) }
             }
         }
         viewModelScope.launch {
@@ -600,6 +661,9 @@ class MeetingViewModel @JvmOverloads constructor(
         }
         startMeetingsListener(user.uid)
         refreshLiveKitAndTurn(manual = false)
+        if (user.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true) {
+            loadCloudflareSfuAdminConfig()
+        }
     }
 
     private fun startMeetingsListener(uid: String) {
@@ -737,6 +801,151 @@ class MeetingViewModel @JvmOverloads constructor(
         }
     }
 
+    fun loadCloudflareSfuAdminConfig() {
+        val current = _uiState.value
+        if (!current.isAdmin) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cfAdminConfig = it.cfAdminConfig.copy(isLoading = true, statusMessage = null)) }
+            val token = runCatching { firebaseAuth.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isLoading = false,
+                            statusMessage = "Token login admin belum tersedia. Masuk ulang terlebih dahulu.",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val res = networkClient.fetchCloudflareSfuAdminConfig(token)
+            res.onSuccess { cfg ->
+                _uiState.update {
+                    it.copy(cfAdminConfig = cfg.copy(isLoading = false, statusMessage = null, statusIsError = false))
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isLoading = false,
+                            statusMessage = "Gagal memuat konfigurasi Dual SFU: ${err.localizedMessage ?: "error"}",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveCloudflareSfuAdminConfig(
+        enabled: Boolean,
+        appId: String,
+        appSecret: String?,
+        clearSecret: Boolean,
+        routingMode: String,
+        maxLiveKitParticipants: Int,
+        autoSwitchThreshold: Int,
+    ) {
+        val current = _uiState.value
+        if (!current.isAdmin) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cfAdminConfig = it.cfAdminConfig.copy(isSaving = true, statusMessage = null)) }
+            val token = runCatching { firebaseAuth.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isSaving = false,
+                            statusMessage = "Token login admin tidak tersedia.",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val res = networkClient.saveCloudflareSfuAdminConfig(
+                firebaseIdToken = token,
+                enabled = enabled,
+                appId = appId,
+                appSecret = appSecret,
+                clearSecret = clearSecret,
+                routingMode = routingMode,
+                maxLiveKitParticipants = maxLiveKitParticipants,
+                autoSwitchThreshold = autoSwitchThreshold,
+            )
+            res.onSuccess { cfg ->
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = cfg.copy(
+                            isSaving = false,
+                            statusMessage = "Konfigurasi Dual SFU berhasil disimpan di server.",
+                            statusIsError = false,
+                        ),
+                    )
+                }
+                refreshLiveKitAndTurn(manual = false)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isSaving = false,
+                            statusMessage = "Gagal menyimpan Dual SFU: ${err.localizedMessage ?: "error"}",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun testCloudflareSfuAdminConfig(appId: String, appSecret: String?) {
+        val current = _uiState.value
+        if (!current.isAdmin) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cfAdminConfig = it.cfAdminConfig.copy(isTesting = true, statusMessage = null)) }
+            val token = runCatching { firebaseAuth.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isTesting = false,
+                            statusMessage = "Token login admin tidak tersedia.",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val res = networkClient.testCloudflareSfuAdminConfig(
+                firebaseIdToken = token,
+                appId = appId,
+                appSecret = appSecret,
+            )
+            res.onSuccess { msg ->
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isTesting = false,
+                            statusMessage = msg,
+                            statusIsError = false,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        cfAdminConfig = it.cfAdminConfig.copy(
+                            isTesting = false,
+                            statusMessage = "Uji Cloudflare gagal: ${err.localizedMessage ?: "periksa App ID & Secret"}",
+                            statusIsError = true,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     fun updateRoomPassword(password: String) {
         _uiState.update { it.copy(roomPassword = password.take(64)) }
     }
@@ -763,6 +972,9 @@ class MeetingViewModel @JvmOverloads constructor(
                 activeModal = modal,
                 newRoomSuffix = if (modal == LobbyModal.NEW) generateRoomSuffix() else state.newRoomSuffix,
             )
+        }
+        if (modal == LobbyModal.LOGIN && _uiState.value.isAdmin) {
+            loadCloudflareSfuAdminConfig()
         }
     }
 
@@ -813,6 +1025,8 @@ class MeetingViewModel @JvmOverloads constructor(
     fun onAppResumed() {
         if (_uiState.value.joined) {
             networkClient.ensureConnectedAndAudioHealthy()
+        } else if (System.currentTimeMillis() - lastAlertCheckAtMs > 60_000L) {
+            checkForUpdates(silent = true)
         }
     }
 
@@ -1901,6 +2115,142 @@ class MeetingViewModel @JvmOverloads constructor(
 
     fun dismissUpdatePopup() = _uiState.update { it.copy(updatePopupDismissed = true) }
 
+    fun dismissAnnouncement() = _uiState.update { it.copy(announcementDismissed = true) }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(notificationsEnabled = enabled) }
+        val appContext = getApplication<Application>()
+        if (enabled) {
+            UpdateCheckJobService.schedule(appContext)
+        } else {
+            UpdateCheckJobService.cancel(appContext)
+        }
+        viewModelScope.launch {
+            storage.setNotificationsEnabled(enabled)
+            if (enabled) {
+                maybeDispatchAlertNotifications(
+                    updateInfo = _uiState.value.updateInfo,
+                    announcement = _uiState.value.announcement,
+                )
+            }
+        }
+        val lang = _uiState.value.lang
+        showToast(
+            if (enabled) {
+                tr(lang, "Notifikasi update & pengumuman diaktifkan.", "Update & announcement notifications enabled.")
+            } else {
+                tr(lang, "Notifikasi update & pengumuman dimatikan.", "Update & announcement notifications turned off.")
+            },
+        )
+    }
+
+    fun onNotificationPermissionGranted() {
+        val appContext = getApplication<Application>()
+        AppAlertNotifier.ensureChannel(appContext, _uiState.value.lang)
+        if (_uiState.value.notificationsEnabled) {
+            UpdateCheckJobService.schedule(appContext)
+        }
+        viewModelScope.launch {
+            maybeDispatchAlertNotifications(
+                updateInfo = _uiState.value.updateInfo,
+                announcement = _uiState.value.announcement,
+            )
+        }
+        showToast(
+            tr(
+                _uiState.value.lang,
+                "Izin notifikasi aktif — info update & pengumuman akan diberitahukan.",
+                "Notification permission granted — updates & announcements will be notified.",
+            ),
+        )
+    }
+
+    fun openAnnouncementLink(context: Context) {
+        val url = _uiState.value.announcement?.buttonUrl.orEmpty().trim()
+        val lang = _uiState.value.lang
+        if (url.isBlank()) return
+        if (!UpdateChecker.openUpdateUrl(context, url)) {
+            showToast(
+                tr(
+                    lang,
+                    "Tautan pengumuman tidak valid.",
+                    "Announcement link is invalid.",
+                ),
+            )
+        }
+    }
+
+    fun saveAnnouncementConfig(
+        enabled: Boolean,
+        title: String,
+        message: String,
+        buttonUrl: String,
+        buttonText: String,
+    ) {
+        val current = _uiState.value
+        if (!current.isAdmin || current.isSavingAnnouncement) return
+        val lang = current.lang
+        val cleanUrl = buttonUrl.trim()
+        if (cleanUrl.isNotEmpty() &&
+            !cleanUrl.startsWith("https://", ignoreCase = true) &&
+            !cleanUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            showToast(
+                tr(
+                    lang,
+                    "Link tombol pengumuman harus diawali https:// atau http://",
+                    "Announcement button link must start with https:// or http://",
+                ),
+            )
+            return
+        }
+        if (enabled && title.isBlank() && message.isBlank()) {
+            showToast(
+                tr(
+                    lang,
+                    "Isi judul atau pesan pengumuman terlebih dahulu.",
+                    "Please enter an announcement title or message first.",
+                ),
+            )
+            return
+        }
+        _uiState.update { it.copy(isSavingAnnouncement = true) }
+        viewModelScope.launch {
+            val result = firestore.saveSiteAnnouncement(
+                enabled = enabled,
+                title = title,
+                message = message,
+                buttonUrl = cleanUrl,
+                buttonText = buttonText,
+            )
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isSavingAnnouncement = false,
+                        announcementDismissed = false,
+                    )
+                }
+                checkForUpdates(silent = true)
+                showToast(
+                    if (enabled) {
+                        tr(lang, "Pengumuman resmi dipublikasikan!", "Official announcement published!")
+                    } else {
+                        tr(lang, "Pengumuman dinonaktifkan.", "Announcement disabled.")
+                    },
+                )
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSavingAnnouncement = false) }
+                showToast(
+                    err.localizedMessage ?: tr(
+                        lang,
+                        "Gagal menyimpan pengumuman.",
+                        "Failed to save announcement.",
+                    ),
+                )
+            }
+        }
+    }
+
     fun saveCustomUpdateConfig(url: String, version: String, fileSize: String) {
         val current = _uiState.value
         if (!current.isAdmin || current.isSavingUpdateConfig) return
@@ -1970,12 +2320,14 @@ class MeetingViewModel @JvmOverloads constructor(
         if (_uiState.value.isCheckingUpdate) return
         val lang = _uiState.value.lang
         val hadUpdateBefore = _uiState.value.updateInfo?.hasUpdate == true
+        lastAlertCheckAtMs = System.currentTimeMillis()
         _uiState.update { it.copy(isCheckingUpdate = true) }
         viewModelScope.launch {
             val info = UpdateChecker.checkForUpdates(
                 httpClient = networkClient.getOkHttpClient(),
                 firestore = firestore,
             )
+            val announcement = runCatching { firestore.getSiteAnnouncement() }.getOrNull()
             _uiState.update {
                 it.copy(
                     updateInfo = info,
@@ -1983,21 +2335,83 @@ class MeetingViewModel @JvmOverloads constructor(
                     updatePopupDismissed = if (!hadUpdateBefore && info.hasUpdate) false else it.updatePopupDismissed,
                 )
             }
+            applyAnnouncementState(announcement)
+            maybeDispatchAlertNotifications(updateInfo = info, announcement = announcement)
             if (!silent) {
+                val hasActiveAnnouncement = announcement?.isVisibleOnZiiYou == true
+                val announcementLabel = announcement?.let {
+                    it.title.ifBlank { it.message.take(40) }
+                }.orEmpty()
                 val msg = when {
                     info.hasUpdate -> tr(
                         lang,
                         "Update v${info.latestVersion} tersedia — unduh di menu Profil.",
                         "Update v${info.latestVersion} available — download in Profile menu.",
                     )
+                    hasActiveAnnouncement -> tr(
+                        lang,
+                        "Ada pengumuman baru: $announcementLabel",
+                        "New announcement: $announcementLabel",
+                    )
                     info.error != null -> info.error
                     else -> tr(
                         lang,
-                        "Belum ada update baru (v${BuildConfig.VERSION_NAME}).",
-                        "No new updates yet (v${BuildConfig.VERSION_NAME}).",
+                        "Belum ada update atau pengumuman baru (v${BuildConfig.VERSION_NAME}).",
+                        "No new updates or announcements yet (v${BuildConfig.VERSION_NAME}).",
                     )
                 }
                 showToast(msg)
+            }
+        }
+    }
+
+    private fun applyAnnouncementState(next: SiteAnnouncementInfo?) {
+        _uiState.update { state ->
+            val prevKey = state.announcement?.notificationKey
+            val nextKey = next?.notificationKey
+            val changedAndActive = next?.isVisibleOnZiiYou == true && nextKey != prevKey
+            state.copy(
+                announcement = next,
+                announcementDismissed = if (changedAndActive) false else state.announcementDismissed,
+            )
+        }
+    }
+
+    private suspend fun maybeDispatchAlertNotifications(
+        updateInfo: AppUpdateInfo?,
+        announcement: SiteAnnouncementInfo?,
+    ) {
+        val state = _uiState.value
+        val appContext = getApplication<Application>()
+        if (!state.notificationsEnabled || !AppAlertNotifier.hasNotificationPermission(appContext)) {
+            return
+        }
+        val prefs = storage.prefsFlow.first()
+        if (updateInfo != null &&
+            updateInfo.hasUpdate &&
+            updateInfo.latestVersion.isNotBlank() &&
+            updateInfo.latestVersion != prefs.lastNotifiedUpdateVersion
+        ) {
+            val sent = AppAlertNotifier.notifyUpdateAvailable(
+                context = appContext,
+                info = updateInfo,
+                lang = state.lang,
+            )
+            if (sent) {
+                storage.setLastNotifiedUpdateVersion(updateInfo.latestVersion)
+            }
+        }
+        if (announcement != null && announcement.isVisibleOnZiiYou) {
+            val key = announcement.notificationKey
+            if (key.isNotBlank() && key != prefs.lastNotifiedAnnouncementKey) {
+                val sent = AppAlertNotifier.notifyAnnouncement(
+                    context = appContext,
+                    announcement = announcement,
+                    lang = state.lang,
+                )
+                if (sent) {
+                    storage.setLastNotifiedAnnouncementKey(key)
+                }
             }
         }
     }
@@ -2244,6 +2658,7 @@ class MeetingViewModel @JvmOverloads constructor(
         serverConnectJob?.cancel()
         MeetingAudioService.stop(getApplication())
         networkClient.disconnect()
+        networkClient.cloudflareSfuClient.release()
         recorder.release()
         recordTimerJob?.cancel()
         toastJob?.cancel()

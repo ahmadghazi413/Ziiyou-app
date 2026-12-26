@@ -7,6 +7,9 @@ import com.example.data.FirestoreRepository
 import com.example.model.AnnotationStroke
 import com.example.model.AnnotationTool
 import com.example.model.ChatMessage
+import com.example.model.CloudflareSfuAdminConfig
+import com.example.model.CloudflareTrackMeta
+import com.example.model.DualSfuCapacityStatus
 import com.example.model.LiveKitTurnSyncState
 import com.example.model.NetworkQuality
 import com.example.model.NormalizedPoint
@@ -16,6 +19,7 @@ import com.example.model.RemoteDocumentState
 import com.example.model.RemoteSnapshotState
 import com.example.model.ScreenRelayFrame
 import com.example.model.ServerConnectionMode
+import com.example.model.SfuProvider
 import com.example.model.TurnServerConfig
 import io.livekit.android.ConnectOptions
 import io.livekit.android.LiveKit
@@ -105,6 +109,7 @@ private data class LiveKitTokenPayload(
     val wsUrl: String,
     val token: String,
     val fallbackToMesh: Boolean,
+    val conflictCloudflare: Boolean = false,
 )
 
 /**
@@ -161,10 +166,40 @@ class MeetingNetworkClient(context: Context) {
     private val _incomingEvents = MutableSharedFlow<RoomNetworkEvent>(extraBufferCapacity = 96)
     val incomingEvents: SharedFlow<RoomNetworkEvent> = _incomingEvents.asSharedFlow()
 
+    val cloudflareSfuClient = CloudflareSfuClient(
+        appContext = appContext,
+        httpClient = httpClient,
+        onLocalTracksUpdated = { tracks -> sendCfTracksUpdated(tracks) },
+        onConnectionStateChanged = { stateLabel ->
+            if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                when (stateLabel) {
+                    "CONNECTED", "COMPLETED" -> {
+                        _connectionMode.value = ServerConnectionMode.CLOUDFLARE
+                        _connectionDetail.value = "Server (ziiyou.web.id)"
+                    }
+                    "CHECKING", "CONNECTING" -> {
+                        if (_connectionMode.value != ServerConnectionMode.CLOUDFLARE) {
+                            _connectionMode.value = ServerConnectionMode.CONNECTING
+                        }
+                        _connectionDetail.value = "Menghubungkan ke server..."
+                    }
+                    "FAILED" -> {
+                        _connectionDetail.value = "Koneksi server terganggu, mencoba ulang..."
+                    }
+                }
+            }
+        },
+    )
+    val cfRemoteVideoSlots: StateFlow<List<CfRemoteVideoSlot>> = cloudflareSfuClient.remoteVideoSlots
+    val cfLocalVideoTrack: StateFlow<livekit.org.webrtc.VideoTrack?> = cloudflareSfuClient.localVideoTrack
+    val cfEglBaseContext: livekit.org.webrtc.EglBase.Context
+        get() = cloudflareSfuClient.eglBaseContext
+
     private var roomEventJob: Job? = null
     private var heartbeatJob: Job? = null
     private var audioWatchdogJob: Job? = null
     private var liveKitConnectJob: Job? = null
+    private var cloudflareConnectJob: Job? = null
     private var activeWebSocket: WebSocket? = null
     private var sessionNonce: Long = 0L
     private val mediaMutex = Mutex()
@@ -181,6 +216,10 @@ class MeetingNetworkClient(context: Context) {
     private var currentQuality: NetworkQuality = NetworkQuality.GOOD
     private var lastVisiblePeersKey: String = ""
     private var sfuEnabledInRoom: Boolean = false
+
+    @Volatile
+    private var assignedRoomProvider: SfuProvider? = null
+    private val cfTrackDirectory = LinkedHashMap<String, CloudflareTrackMeta>()
     private var liveKitRetryAttempt: Int = 0
     private val wsPeerMap = LinkedHashMap<String, Participant>()
     private var lastReportedLocalMicDead: Boolean = false
@@ -218,7 +257,14 @@ class MeetingNetworkClient(context: Context) {
         var turnHealthNote = ""
         var serverHasIssue = false
 
-        // 1. LiveKit SFU status straight from https://ziiyou.web.id/api/livekit/status
+        var detectedProvider = ""
+        var detectedRoutingMode = "auto"
+        var detectedCfEnabled = false
+        var detectedCfConfigured = false
+        var detectedCfAppId = ""
+        var detectedCapacity: DualSfuCapacityStatus? = null
+
+        // 1. Dual SFU status straight from https://ziiyou.web.id/api/livekit/status
         runCatching {
             val req = Request.Builder()
                 .url("$DEFAULT_SERVER_URL/api/livekit/status")
@@ -234,6 +280,12 @@ class MeetingNetworkClient(context: Context) {
                     lkAuthValid = authValid
                     val url = obj.optString("url").trim()
                     if (url.isNotBlank()) detectedLkUrl = url
+                    detectedProvider = obj.optString("provider").trim()
+                    detectedRoutingMode = obj.optString("routingMode").ifBlank { "auto" }
+                    detectedCfEnabled = obj.optBoolean("cloudflareEnabled", false)
+                    detectedCfConfigured = obj.optBoolean("cloudflareConfigured", false)
+                    detectedCfAppId = obj.optString("cloudflareAppId").trim()
+                    detectedCapacity = parseCapacityJson(obj.optJSONObject("capacity"))
                     if (enabled && configured && authValid && url.isNotBlank()) {
                         lkReady = true
                         lkStatus = "SFU aktif: ${url.removePrefix("wss://").removePrefix("https://")}"
@@ -351,9 +403,179 @@ class MeetingNetworkClient(context: Context) {
             serverHasIssue = serverHasIssue,
             isRefreshing = false,
             lastSyncedAt = System.currentTimeMillis(),
+            activeProvider = detectedProvider,
+            routingMode = detectedRoutingMode,
+            cloudflareEnabled = detectedCfEnabled,
+            cloudflareConfigured = detectedCfConfigured,
+            cloudflareAppId = detectedCfAppId,
+            capacity = detectedCapacity,
         )
         _syncState.value = next
         next
+    }
+
+    suspend fun fetchCloudflareSfuAdminConfig(
+        firebaseIdToken: String,
+    ): Result<CloudflareSfuAdminConfig> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("$DEFAULT_SERVER_URL/api/admin/cloudflare-sfu-config")
+                .header("Authorization", "Bearer $firebaseIdToken")
+                .header("Cache-Control", "no-cache")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (resp.isSuccessful) {
+                    Result.success(parseAdminDualSfuConfig(obj))
+                } else {
+                    val err = obj.optString("error").ifBlank { "HTTP ${resp.code}" }
+                    Result.failure(IllegalStateException(err))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveCloudflareSfuAdminConfig(
+        firebaseIdToken: String,
+        enabled: Boolean,
+        appId: String,
+        appSecret: String?,
+        clearSecret: Boolean,
+        routingMode: String,
+        maxLiveKitParticipants: Int,
+        autoSwitchThreshold: Int,
+        resetToEnv: Boolean = false,
+    ): Result<CloudflareSfuAdminConfig> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().apply {
+                if (resetToEnv) {
+                    put("resetToEnv", true)
+                } else {
+                    put("enabled", enabled)
+                    put("appId", appId.trim())
+                    if (!appSecret.isNullOrBlank()) {
+                        put("appSecret", appSecret.trim())
+                    }
+                    if (clearSecret) {
+                        put("clearSecret", true)
+                    }
+                    put("routingMode", routingMode)
+                    put("maxLiveKitParticipants", maxLiveKitParticipants.coerceIn(1, 10000))
+                    put("autoSwitchThreshold", autoSwitchThreshold.coerceIn(1, maxLiveKitParticipants.coerceAtLeast(1)))
+                }
+            }
+            val req = Request.Builder()
+                .url("$DEFAULT_SERVER_URL/api/admin/cloudflare-sfu-config")
+                .header("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (resp.isSuccessful) {
+                    Result.success(parseAdminDualSfuConfig(obj))
+                } else {
+                    val err = obj.optString("error").ifBlank { "HTTP ${resp.code}" }
+                    Result.failure(IllegalStateException(err))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun testCloudflareSfuAdminConfig(
+        firebaseIdToken: String,
+        appId: String,
+        appSecret: String?,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().apply {
+                if (appId.isNotBlank()) put("appId", appId.trim())
+                if (!appSecret.isNullOrBlank()) put("appSecret", appSecret.trim())
+            }
+            val req = Request.Builder()
+                .url("$DEFAULT_SERVER_URL/api/admin/cloudflare-sfu-test")
+                .header("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (resp.isSuccessful && obj.optBoolean("ok", true)) {
+                    val msg = obj.optString("message").ifBlank { "Koneksi Cloudflare Realtime SFU berhasil!" }
+                    Result.success(msg)
+                } else {
+                    val err = obj.optString("error").ifBlank { "Gagal menguji Cloudflare (HTTP ${resp.code})" }
+                    Result.failure(IllegalStateException(err))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun parseCapacityJson(obj: JSONObject?): DualSfuCapacityStatus? {
+        if (obj == null) return null
+        val maxLk = obj.optInt("maxLiveKitParticipants", 100).coerceAtLeast(1)
+        val activeLk = obj.optInt("livekitActiveParticipants", 0).coerceAtLeast(0)
+        return DualSfuCapacityStatus(
+            routingMode = obj.optString("routingMode").ifBlank { "auto" },
+            maxLiveKitParticipants = maxLk,
+            autoSwitchThreshold = obj.optInt("autoSwitchThreshold", 90).coerceIn(1, maxLk),
+            livekitActiveParticipants = activeLk,
+            livekitRemaining = obj.optInt("livekitRemaining", (maxLk - activeLk).coerceAtLeast(0)).coerceAtLeast(0),
+            cloudflareActiveParticipants = obj.optInt("cloudflareActiveParticipants", 0).coerceAtLeast(0),
+            p2pActiveParticipants = obj.optInt("p2pActiveParticipants", 0).coerceAtLeast(0),
+            livekitRoomsCount = obj.optInt("livekitRoomsCount", 0).coerceAtLeast(0),
+            cloudflareRoomsCount = obj.optInt("cloudflareRoomsCount", 0).coerceAtLeast(0),
+            p2pRoomsCount = obj.optInt("p2pRoomsCount", 0).coerceAtLeast(0),
+            nextRoomProvider = obj.optString("nextRoomProvider").ifBlank { "livekit" },
+        )
+    }
+
+    private fun parseAdminDualSfuConfig(root: JSONObject): CloudflareSfuAdminConfig {
+        val cfg = root.optJSONObject("config") ?: root
+        val cap = parseCapacityJson(root.optJSONObject("capacity") ?: cfg.optJSONObject("capacity"))
+            ?: DualSfuCapacityStatus()
+        val maxLk = cfg.optInt("maxLiveKitParticipants", cap.maxLiveKitParticipants).coerceAtLeast(1)
+        return CloudflareSfuAdminConfig(
+            enabled = cfg.optBoolean("enabled", false),
+            appId = cfg.optString("appId").trim(),
+            hasSecret = cfg.optBoolean("hasSecret", false),
+            routingMode = cfg.optString("routingMode").ifBlank { cap.routingMode },
+            maxLiveKitParticipants = maxLk,
+            autoSwitchThreshold = cfg.optInt("autoSwitchThreshold", cap.autoSwitchThreshold).coerceIn(1, maxLk),
+            capacity = cap,
+            source = cfg.optString("source").ifBlank { root.optString("source") },
+        )
+    }
+
+    private fun parseCfTracksArray(arr: JSONArray?): List<CloudflareTrackMeta> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val peerId = item.optString("peerId").trim()
+                val sid = item.optString("sessionId").trim()
+                val trackName = item.optString("trackName").trim()
+                val kind = item.optString("kind").trim().lowercase()
+                val source = item.optString("source").trim().lowercase()
+                if (peerId.isNotBlank() && sid.isNotBlank() && trackName.isNotBlank()) {
+                    add(CloudflareTrackMeta(peerId, sid, trackName, kind, source))
+                }
+            }
+        }
     }
 
     suspend fun connectToRoom(
@@ -611,28 +833,96 @@ class MeetingNetworkClient(context: Context) {
                     }
                 }
 
-                // SFU status — ONLY request /api/livekit/token AFTER room:state confirms WS join!
+                // Dual SFU routing on room:state (locks provider per room session).
                 val sfuStatus = obj.optJSONObject("sfuStatus")
                 val enabled = sfuStatus?.optBoolean("enabled", false) ?: false
-                sfuEnabledInRoom = enabled
-                if (enabled) {
-                    scheduleLiveKitConnect(mySession)
-                } else {
-                    disconnectLiveKitOnly()
-                    _connectionMode.value = ServerConnectionMode.WEBSOCKET
-                    _connectionDetail.value = "Terhubung via Mesh (ziiyou.web.id)"
+                val rawProvider = sfuStatus?.optString("provider")?.trim()?.lowercase().orEmpty()
+                val resolvedProvider = when (rawProvider) {
+                    "cloudflare" -> SfuProvider.CLOUDFLARE
+                    "livekit" -> if (enabled) SfuProvider.LIVEKIT else SfuProvider.P2P
+                    "p2p", "mesh" -> SfuProvider.P2P
+                    else -> if (enabled) SfuProvider.LIVEKIT else SfuProvider.P2P
+                }
+                assignedRoomProvider = resolvedProvider
+                sfuEnabledInRoom = resolvedProvider == SfuProvider.LIVEKIT
+
+                // Populate Cloudflare remote track directory from room:state
+                cfTrackDirectory.clear()
+                parseCfTracksArray(obj.optJSONArray("cfTracks")).forEach { meta ->
+                    if (meta.peerId != currentPeerId) {
+                        cfTrackDirectory["${meta.peerId}|${meta.source}|${meta.trackName}"] = meta
+                    }
+                }
+
+                when (resolvedProvider) {
+                    SfuProvider.CLOUDFLARE -> {
+                        liveKitConnectJob?.cancel()
+                        liveKitConnectJob = null
+                        disconnectLiveKitOnly()
+                        scheduleCloudflareConnect(mySession)
+                    }
+                    SfuProvider.LIVEKIT -> {
+                        disconnectCloudflareOnly()
+                        scheduleLiveKitConnect(mySession)
+                    }
+                    SfuProvider.P2P -> {
+                        disconnectLiveKitOnly()
+                        disconnectCloudflareOnly()
+                        _connectionMode.value = ServerConnectionMode.WEBSOCKET
+                        _connectionDetail.value = "Terhubung via Mesh (ziiyou.web.id)"
+                    }
                 }
             }
             "rtc:sfu-status" -> {
-                val enabled = obj.optJSONObject("sfuStatus")?.optBoolean("enabled", false) ?: false
+                val sfuStatus = obj.optJSONObject("sfuStatus")
+                val enabled = sfuStatus?.optBoolean("enabled", false) ?: false
+                val incomingProvider = sfuStatus?.optString("provider")?.trim()?.lowercase().orEmpty()
+                // Never move an active room already locked on Cloudflare, and never force-switch mid-call to Cloudflare.
+                if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                    return
+                }
+                if (incomingProvider == "cloudflare") {
+                    return
+                }
                 sfuEnabledInRoom = enabled
                 if (enabled) {
+                    assignedRoomProvider = SfuProvider.LIVEKIT
                     liveKitRetryAttempt = 0
                     scheduleLiveKitConnect(mySession)
                 } else {
+                    assignedRoomProvider = SfuProvider.P2P
                     disconnectLiveKitOnly()
                     _connectionMode.value = ServerConnectionMode.WEBSOCKET
                     _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
+                }
+            }
+            "cf:tracks-updated" -> {
+                val peerId = obj.optString("peerId").trim()
+                val incoming = parseCfTracksArray(obj.optJSONArray("tracks"))
+                if (peerId.isNotBlank() && peerId != currentPeerId) {
+                    val keysToDrop = cfTrackDirectory.keys.filter { it.startsWith("$peerId|") }
+                    keysToDrop.forEach { cfTrackDirectory.remove(it) }
+                    incoming.take(16).forEach { meta ->
+                        cfTrackDirectory["${meta.peerId}|${meta.source}|${meta.trackName}"] = meta
+                    }
+                } else {
+                    incoming.filter { it.peerId != currentPeerId }.take(16).forEach { meta ->
+                        cfTrackDirectory["${meta.peerId}|${meta.source}|${meta.trackName}"] = meta
+                    }
+                }
+                if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                    val snapshot = cfTrackDirectory.values.toList()
+                    scope.launch { cloudflareSfuClient.syncRemoteTracks(snapshot) }
+                }
+            }
+            "cf:tracks-removed" -> {
+                val peerId = obj.optString("peerId").trim()
+                if (peerId.isNotBlank()) {
+                    val keysToDrop = cfTrackDirectory.keys.filter { it.startsWith("$peerId|") }
+                    keysToDrop.forEach { cfTrackDirectory.remove(it) }
+                    if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                        scope.launch { cloudflareSfuClient.removePeerTracks(peerId) }
+                    }
                 }
             }
             "rtc:turn-config" -> {
@@ -658,6 +948,9 @@ class MeetingNetworkClient(context: Context) {
                 if (p.id != currentPeerId) {
                     wsPeerMap[p.id] = p
                     _remoteParticipants.value = wsPeerMap.values.toList()
+                    if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                        cloudflareSfuClient.updatePeerDirectory(wsPeerMap.toMap())
+                    }
                     emitVisiblePeersIfChanged()
                 }
             }
@@ -666,6 +959,14 @@ class MeetingNetworkClient(context: Context) {
                 if (wsPeerMap.remove(id) != null) {
                     _remoteParticipants.value = wsPeerMap.values.toList()
                     emitVisiblePeersIfChanged()
+                }
+                if (id.isNotBlank()) {
+                    val keysToDrop = cfTrackDirectory.keys.filter { it.startsWith("$id|") }
+                    keysToDrop.forEach { cfTrackDirectory.remove(it) }
+                    if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                        cloudflareSfuClient.updatePeerDirectory(wsPeerMap.toMap())
+                        scope.launch { cloudflareSfuClient.removePeerTracks(id) }
+                    }
                 }
             }
             "participant:quality" -> {
@@ -804,16 +1105,50 @@ class MeetingNetworkClient(context: Context) {
         }
     }
 
+    private fun scheduleCloudflareConnect(mySession: Long) {
+        cloudflareConnectJob?.cancel()
+        cloudflareConnectJob = scope.launch {
+            if (mySession != sessionNonce || assignedRoomProvider != SfuProvider.CLOUDFLARE) return@launch
+            _connectionMode.value = ServerConnectionMode.CONNECTING
+            _connectionDetail.value = "Menghubungkan ke server..."
+            val res = cloudflareSfuClient.connectSession(
+                roomCode = currentRoomCode,
+                selfPeerId = currentPeerId,
+                iceServers = buildWebRtcIceServers(),
+                micOn = currentMicOn,
+                camOn = currentCamOn,
+                initialRemoteTracks = cfTrackDirectory.values.toList(),
+                peerDirectory = wsPeerMap.toMap(),
+            )
+            if (mySession != sessionNonce) return@launch
+            res.onSuccess {
+                _connectionMode.value = ServerConnectionMode.CLOUDFLARE
+                _connectionDetail.value = "Server (ziiyou.web.id)"
+            }.onFailure { err ->
+                Log.w(TAG, "Cloudflare SFU connect failed: ${err.message}")
+                _connectionMode.value = ServerConnectionMode.WEBSOCKET
+                _connectionDetail.value = "Mode Mesh aktif (ziiyou.web.id)"
+            }
+        }
+    }
+
     private fun scheduleLiveKitConnect(mySession: Long, delayMs: Long = 0L) {
         liveKitConnectJob?.cancel()
         liveKitConnectJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
-            if (mySession != sessionNonce || !sfuEnabledInRoom) return@launch
+            if (mySession != sessionNonce || !sfuEnabledInRoom || assignedRoomProvider == SfuProvider.CLOUDFLARE) return@launch
 
             val tokenResult = fetchLiveKitToken(currentRoomCode, currentPeerId)
             if (mySession != sessionNonce) return@launch
 
             tokenResult.onSuccess { payload ->
+                if (payload.conflictCloudflare) {
+                    assignedRoomProvider = SfuProvider.CLOUDFLARE
+                    sfuEnabledInRoom = false
+                    disconnectLiveKitOnly()
+                    scheduleCloudflareConnect(mySession)
+                    return@onSuccess
+                }
                 if (payload.fallbackToMesh) {
                     sfuEnabledInRoom = false
                     disconnectLiveKitOnly()
@@ -900,6 +1235,11 @@ class MeetingNetworkClient(context: Context) {
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (resp.code == 409) {
+                    return@withContext Result.success(
+                        LiveKitTokenPayload(wsUrl = "", token = "", fallbackToMesh = false, conflictCloudflare = true),
+                    )
+                }
                 if (obj?.optBoolean("fallbackToMesh", false) == true) {
                     return@withContext Result.success(
                         LiveKitTokenPayload(wsUrl = "", token = "", fallbackToMesh = true),
@@ -1172,6 +1512,8 @@ class MeetingNetworkClient(context: Context) {
                     if (localMicTrack != null && !currentMicOn) {
                         runCatching { localMicTrack.rtcTrack.setEnabled(false) }
                     }
+                } else if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                    cloudflareSfuClient.ensureRemoteAudioActive()
                 } else if (sfuEnabledInRoom && activeWebSocket != null && liveKitConnectJob?.isActive != true) {
                     // 3. Auto-recover transient WebRTC disconnects while still in the room.
                     liveKitRetryAttempt = 0
@@ -1193,6 +1535,12 @@ class MeetingNetworkClient(context: Context) {
                 }
             }
             syncLiveKitState(room)
+        } else if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+            if (cloudflareSfuClient.isActive()) {
+                cloudflareSfuClient.ensureRemoteAudioActive()
+            } else if (activeWebSocket != null && cloudflareConnectJob?.isActive != true) {
+                scheduleCloudflareConnect(mySession)
+            }
         } else if (sfuEnabledInRoom && activeWebSocket != null && liveKitConnectJob?.isActive != true) {
             liveKitRetryAttempt = 0
             scheduleLiveKitConnect(mySession, delayMs = 300L)
@@ -1464,6 +1812,11 @@ class MeetingNetworkClient(context: Context) {
         mediaMutex.withLock {
             currentMicOn = enabled
             lastReportedLocalMicDead = false
+            if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                runCatching { cloudflareSfuClient.setMicrophoneEnabled(enabled) }
+                sendParticipantUpdate()
+                return
+            }
             val room = _liveKitRoom.value
             if (room != null) {
                 runCatching {
@@ -1493,6 +1846,11 @@ class MeetingNetworkClient(context: Context) {
         mediaMutex.withLock {
             currentCamOn = enabled
             lastReportedLocalCamDead = false
+            if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                runCatching { cloudflareSfuClient.setCameraEnabled(enabled) }
+                sendParticipantUpdate()
+                return
+            }
             val room = _liveKitRoom.value
             if (room != null) {
                 runCatching {
@@ -1546,6 +1904,10 @@ class MeetingNetworkClient(context: Context) {
     fun switchCamera() {
         scope.launch {
             mediaMutex.withLock {
+                if (assignedRoomProvider == SfuProvider.CLOUDFLARE) {
+                    runCatching { cloudflareSfuClient.switchCamera() }
+                    return@withLock
+                }
                 val room = _liveKitRoom.value ?: return@withLock
                 val localTrack = room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
                 if (localTrack != null) {
@@ -1731,6 +2093,28 @@ class MeetingNetworkClient(context: Context) {
         )
     }
 
+    private fun sendCfTracksUpdated(tracks: List<CloudflareTrackMeta>) {
+        val arr = JSONArray().apply {
+            tracks.take(16).forEach { meta ->
+                put(
+                    JSONObject().apply {
+                        put("peerId", meta.peerId)
+                        put("sessionId", meta.sessionId)
+                        put("trackName", meta.trackName)
+                        put("kind", meta.kind)
+                        put("source", meta.source)
+                    },
+                )
+            }
+        }
+        sendWsPayload(
+            JSONObject().apply {
+                put("type", "cf:tracks-updated")
+                put("tracks", arr)
+            },
+        )
+    }
+
     private fun sendWsPayload(payload: JSONObject) {
         runCatching { activeWebSocket?.send(payload.toString()) }
     }
@@ -1748,17 +2132,28 @@ class MeetingNetworkClient(context: Context) {
         }
     }
 
+    private fun disconnectCloudflareOnly() {
+        cloudflareConnectJob?.cancel()
+        cloudflareConnectJob = null
+        scope.launch { cloudflareSfuClient.disconnect() }
+    }
+
     fun disconnect() {
         sessionNonce++
         liveKitConnectJob?.cancel()
         liveKitConnectJob = null
+        cloudflareConnectJob?.cancel()
+        cloudflareConnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
         audioWatchdogJob?.cancel()
         audioWatchdogJob = null
         lastReportedLocalMicDead = false
         lastReportedLocalCamDead = false
+        assignedRoomProvider = null
+        cfTrackDirectory.clear()
         disconnectLiveKitOnly()
+        scope.launch { cloudflareSfuClient.disconnect() }
         activeWebSocket?.let { ws ->
             runCatching {
                 ws.send(JSONObject().put("type", "room:leave").toString())

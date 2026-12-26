@@ -20,8 +20,14 @@ object UpdateChecker {
         val now = System.currentTimeMillis()
 
         val firestoreInfo = runCatching { firestore.getAppDownloadsConfig() }.getOrNull()
+        resolve(firestoreInfo)
+    }
+
+    fun resolve(firestoreInfo: AppUpdateInfo?): AppUpdateInfo {
+        val currentVersion = BuildConfig.VERSION_NAME
+        val now = System.currentTimeMillis()
         if (firestoreInfo == null) {
-            return@withContext AppUpdateInfo(
+            return AppUpdateInfo(
                 currentVersion = currentVersion,
                 latestVersion = currentVersion,
                 downloadUrl = "",
@@ -39,7 +45,7 @@ object UpdateChecker {
             firestoreInfo.latestVersion.isNotBlank() &&
             compareSemVer(firestoreInfo.latestVersion, currentVersion) > 0
 
-        firestoreInfo.copy(
+        return firestoreInfo.copy(
             currentVersion = currentVersion,
             downloadUrl = if (isHttpUrl) cleanUrl else "",
             sourceLabel = "Link Resmi Admin",

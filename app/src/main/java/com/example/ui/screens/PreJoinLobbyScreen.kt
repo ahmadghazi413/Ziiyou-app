@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Language
@@ -117,8 +118,11 @@ fun PreJoinLobbyScreen(
     onShareSavedMeeting: (MeetingRecord) -> Unit,
     onClearAutoStoppedNotice: () -> Unit,
     onDismissUpdatePopup: () -> Unit,
+    onDismissAnnouncement: () -> Unit,
+    onOpenAnnouncementLink: () -> Unit,
 ) {
     val lang = state.lang
+    var showAnnouncementDetailDialog by remember { mutableStateOf(false) }
     var now by remember { mutableStateOf(Date()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -324,6 +328,58 @@ fun PreJoinLobbyScreen(
                                     contentDescription = tr(lang, "Buka Profil", "Open Profile"),
                                     tint = ZiiTealDark,
                                     modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    val activeAnnouncement = state.announcement?.takeIf { it.isVisibleOnZiiYou }
+                    if (activeAnnouncement != null) {
+                        Surface(
+                            onClick = { showAnnouncementDetailDialog = true },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (state.darkTheme) Color(0xFF2E1065).copy(alpha = 0.45f) else ZiiPurpleSoft,
+                            border = BorderStroke(1.dp, ZiiPurple.copy(alpha = 0.35f)),
+                            modifier = Modifier.testTag("lobby_announcement_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Campaign,
+                                    contentDescription = null,
+                                    tint = ZiiPurple,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeAnnouncement.title.ifBlank {
+                                            tr(lang, "Pengumuman Resmi", "Official Announcement")
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (activeAnnouncement.message.isNotBlank()) {
+                                        Text(
+                                            text = activeAnnouncement.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = tr(lang, "Detail", "View"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ZiiPurple,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
                         }
@@ -838,6 +894,102 @@ fun PreJoinLobbyScreen(
                         .testTag("update_popup_profile_button"),
                 ) {
                     Text(tr(lang, "Buka Profil", "Open Profile"))
+                }
+            },
+        )
+    }
+
+    val isUpdatePopupShowing = popupUpdate?.hasUpdate == true &&
+        !state.updatePopupDismissed &&
+        state.activeModal == LobbyModal.NONE
+    val announcementToShow = state.announcement?.takeIf { it.isVisibleOnZiiYou }
+    val shouldShowAnnouncementPopup = announcementToShow != null &&
+        state.activeModal == LobbyModal.NONE &&
+        !isUpdatePopupShowing &&
+        (!state.announcementDismissed || showAnnouncementDetailDialog)
+    if (shouldShowAnnouncementPopup && announcementToShow != null) {
+        val dismissPopup = {
+            showAnnouncementDetailDialog = false
+            onDismissAnnouncement()
+        }
+        AlertDialog(
+            onDismissRequest = dismissPopup,
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.Campaign,
+                    contentDescription = null,
+                    tint = ZiiPurple,
+                    modifier = Modifier.size(26.dp),
+                )
+            },
+            title = {
+                Text(
+                    text = announcementToShow.title.ifBlank {
+                        tr(lang, "Pengumuman Zii You!", "Zii You! Announcement")
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (announcementToShow.message.isNotBlank()) {
+                        Text(
+                            text = announcementToShow.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = dismissPopup,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("announcement_popup_dismiss_button"),
+                ) {
+                    Text(tr(lang, "Tutup", "Close"))
+                }
+            },
+            confirmButton = {
+                if (announcementToShow.buttonUrl.isNotBlank()) {
+                    Button(
+                        onClick = {
+                            dismissPopup()
+                            onOpenAnnouncementLink()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("announcement_popup_action_button"),
+                    ) {
+                        Text(
+                            announcementToShow.buttonText.ifBlank {
+                                tr(lang, "Buka Tautan", "Open Link")
+                            },
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = dismissPopup,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZiiPurple),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("announcement_popup_ok_button"),
+                    ) {
+                        Text(tr(lang, "Mengerti", "Got it"))
+                    }
                 }
             },
         )

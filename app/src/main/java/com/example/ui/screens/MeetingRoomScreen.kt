@@ -130,6 +130,7 @@ import com.example.model.VirtualBgMode
 import com.example.util.DocumentRenderer
 import com.example.ui.components.AnnotationCanvasOverlay
 import com.example.ui.components.CameraPreviewSurface
+import com.example.ui.components.CfVideoSurface
 import com.example.ui.components.ZiiYouMarkTile
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ZiiAmber
@@ -160,6 +161,7 @@ private val ANNOTATION_COLORS = listOf(
 @Composable
 fun MeetingRoomScreen(
     state: ZiiYouUiState,
+    cfEglBaseContext: livekit.org.webrtc.EglBase.Context,
     hasCameraPermission: Boolean,
     hasMicPermission: Boolean,
     micLevel: Float,
@@ -274,7 +276,7 @@ fun MeetingRoomScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 val (connLabel, connColor) = when (state.connectionMode) {
-                                    ServerConnectionMode.LIVEKIT -> "Server" to ZiiEmerald
+                                    ServerConnectionMode.LIVEKIT, ServerConnectionMode.CLOUDFLARE -> "Server" to ZiiEmerald
                                     ServerConnectionMode.WEBSOCKET -> "Mesh" to ZiiTeal
                                     ServerConnectionMode.CONNECTING -> "..." to ZiiAmber
                                     ServerConnectionMode.ERROR, ServerConnectionMode.OFFLINE -> tr(lang, "Lokal", "Local") to ZiiAmber
@@ -403,7 +405,7 @@ fun MeetingRoomScreen(
                                         )
                                         Text(
                                             text = when (state.connectionMode) {
-                                                ServerConnectionMode.LIVEKIT -> tr(lang, "Terhubung ke Server (sinkron ziiyou.web.id)", "Connected to Server (ziiyou.web.id)")
+                                                ServerConnectionMode.LIVEKIT, ServerConnectionMode.CLOUDFLARE -> tr(lang, "Terhubung ke Server (sinkron ziiyou.web.id)", "Connected to Server (ziiyou.web.id)")
                                                 ServerConnectionMode.WEBSOCKET -> tr(lang, "Terhubung via Mesh (sinkron ziiyou.web.id)", "Connected via Mesh (ziiyou.web.id)")
                                                 ServerConnectionMode.CONNECTING -> tr(lang, "Menghubungkan ke ziiyou.web.id...", "Connecting to ziiyou.web.id...")
                                                 ServerConnectionMode.ERROR -> state.connectionDetail.ifBlank {
@@ -1018,7 +1020,8 @@ fun MeetingRoomScreen(
                             }
                         }
 
-                        val hasVideoStrip = state.remoteVideoSlots.isNotEmpty() || (state.camOn && hasCameraPermission)
+                        val useCfSlots = state.remoteVideoSlots.isEmpty() && state.cfRemoteVideoSlots.isNotEmpty()
+                        val hasVideoStrip = state.remoteVideoSlots.isNotEmpty() || state.cfRemoteVideoSlots.isNotEmpty() || (state.camOn && hasCameraPermission)
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val useSideBySide = state.presentationLayout == PresentationLayoutMode.SIDE_BY_SIDE && hasVideoStrip
                             val sideWidth = if (maxWidth >= 520.dp) 126.dp else 104.dp
@@ -1039,24 +1042,42 @@ fun MeetingRoomScreen(
                                             .fillMaxHeight(),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        items(
-                                            items = state.remoteVideoSlots,
-                                            key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
-                                        ) { slot ->
-                                            CompactRemoteVideoTile(
-                                                slot = slot,
-                                                room = state.liveKitRoom,
-                                                isPinned = state.pinnedPeerId == slot.participantIdentity,
-                                                onClick = { onTogglePinPeer(slot.participantIdentity) },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(94.dp),
-                                            )
+                                        if (useCfSlots) {
+                                            items(
+                                                items = state.cfRemoteVideoSlots,
+                                                key = { "cf_${it.slotId}_${if (it.isScreenShare) "screen" else "cam"}" },
+                                            ) { cfSlot ->
+                                                CompactCfRemoteVideoTile(
+                                                    slot = cfSlot,
+                                                    eglBaseContext = cfEglBaseContext,
+                                                    isPinned = state.pinnedPeerId == cfSlot.slotId,
+                                                    onClick = { onTogglePinPeer(cfSlot.slotId) },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(94.dp),
+                                                )
+                                            }
+                                        } else {
+                                            items(
+                                                items = state.remoteVideoSlots,
+                                                key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
+                                            ) { slot ->
+                                                CompactRemoteVideoTile(
+                                                    slot = slot,
+                                                    room = state.liveKitRoom,
+                                                    isPinned = state.pinnedPeerId == slot.participantIdentity,
+                                                    onClick = { onTogglePinPeer(slot.participantIdentity) },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(94.dp),
+                                                )
+                                            }
                                         }
                                         if (state.camOn && hasCameraPermission) {
                                             item(key = "__local_cam__") {
                                                 CompactLocalPreviewTile(
                                                     state = state,
+                                                    cfEglBaseContext = cfEglBaseContext,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .height(94.dp),
@@ -1078,24 +1099,42 @@ fun MeetingRoomScreen(
                                                 .height(86.dp),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            items(
-                                                items = state.remoteVideoSlots,
-                                                key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
-                                            ) { slot ->
-                                                CompactRemoteVideoTile(
-                                                    slot = slot,
-                                                    room = state.liveKitRoom,
-                                                    isPinned = state.pinnedPeerId == slot.participantIdentity,
-                                                    onClick = { onTogglePinPeer(slot.participantIdentity) },
-                                                    modifier = Modifier
-                                                        .width(120.dp)
-                                                        .fillMaxHeight(),
-                                                )
+                                            if (useCfSlots) {
+                                                items(
+                                                    items = state.cfRemoteVideoSlots,
+                                                    key = { "cf_${it.slotId}_${if (it.isScreenShare) "screen" else "cam"}" },
+                                                ) { cfSlot ->
+                                                    CompactCfRemoteVideoTile(
+                                                        slot = cfSlot,
+                                                        eglBaseContext = cfEglBaseContext,
+                                                        isPinned = state.pinnedPeerId == cfSlot.slotId,
+                                                        onClick = { onTogglePinPeer(cfSlot.slotId) },
+                                                        modifier = Modifier
+                                                            .width(120.dp)
+                                                            .fillMaxHeight(),
+                                                    )
+                                                }
+                                            } else {
+                                                items(
+                                                    items = state.remoteVideoSlots,
+                                                    key = { "${it.participantIdentity}_${if (it.isScreenShare) "screen" else "cam"}_${it.videoPublication?.sid.orEmpty()}" },
+                                                ) { slot ->
+                                                    CompactRemoteVideoTile(
+                                                        slot = slot,
+                                                        room = state.liveKitRoom,
+                                                        isPinned = state.pinnedPeerId == slot.participantIdentity,
+                                                        onClick = { onTogglePinPeer(slot.participantIdentity) },
+                                                        modifier = Modifier
+                                                            .width(120.dp)
+                                                            .fillMaxHeight(),
+                                                    )
+                                                }
                                             }
                                             if (state.camOn && hasCameraPermission) {
                                                 item(key = "__local_cam__") {
                                                     CompactLocalPreviewTile(
                                                         state = state,
+                                                        cfEglBaseContext = cfEglBaseContext,
                                                         modifier = Modifier
                                                             .width(120.dp)
                                                             .fillMaxHeight(),
@@ -1301,6 +1340,119 @@ fun MeetingRoomScreen(
                                         }
                                     }
                                 }
+                            } else if (state.cfRemoteVideoSlots.isNotEmpty()) {
+                                val primaryCf = state.cfRemoteVideoSlots.firstOrNull { it.slotId == state.pinnedPeerId }
+                                    ?: state.cfRemoteVideoSlots.firstOrNull { it.isScreenShare }
+                                    ?: state.cfRemoteVideoSlots.first()
+                                val extraCf = state.cfRemoteVideoSlots.filterNot { it.slotId == primaryCf.slotId }
+                                val isPinnedCf = state.pinnedPeerId == primaryCf.slotId
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1.35f)
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0xFF0F172A))
+                                        .border(
+                                            width = if (isPinnedCf) 2.5.dp else 1.dp,
+                                            color = if (isPinnedCf) ZiiPurple else MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(16.dp),
+                                        )
+                                        .clickable { onTogglePinPeer(primaryCf.slotId) },
+                                ) {
+                                    if ((primaryCf.isScreenShare || primaryCf.camOn) && primaryCf.videoTrack != null) {
+                                        CfVideoSurface(
+                                            videoTrack = primaryCf.videoTrack,
+                                            eglBaseContext = cfEglBaseContext,
+                                            fitContent = primaryCf.isScreenShare,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(72.dp)
+                                                    .clip(RoundedCornerShape(20.dp))
+                                                    .background(Brush.linearGradient(listOf(ZiiBlueStart, ZiiPurple, ZiiTeal))),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = getInitials(primaryCf.displayName),
+                                                    fontSize = 26.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (primaryCf.handRaised) {
+                                        Surface(
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(10.dp),
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = ZiiAmber,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(Icons.Outlined.BackHand, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                                Text(tr(lang, "Tangan", "Hand"), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                            }
+                                        }
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(10.dp),
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xBF0F172A),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            if (!primaryCf.micOn) {
+                                                Icon(Icons.Outlined.MicOff, contentDescription = null, tint = ZiiRedBright, modifier = Modifier.size(13.dp))
+                                            }
+                                            Text(
+                                                text = primaryCf.displayName,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (extraCf.isNotEmpty()) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(92.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(
+                                            items = extraCf,
+                                            key = { "cf_${it.slotId}_${if (it.isScreenShare) "screen" else "cam"}" },
+                                        ) { cfSlot ->
+                                            CompactCfRemoteVideoTile(
+                                                slot = cfSlot,
+                                                eglBaseContext = cfEglBaseContext,
+                                                isPinned = state.pinnedPeerId == cfSlot.slotId,
+                                                onClick = { onTogglePinPeer(cfSlot.slotId) },
+                                                modifier = Modifier
+                                                    .width(124.dp)
+                                                    .fillMaxHeight(),
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
                             // Primary Local Video Tile
@@ -1324,6 +1476,7 @@ fun MeetingRoomScreen(
                             ) {
                                 val lkRoom = state.liveKitRoom
                                 val lkLocalPub = state.localVideoPublication
+                                val cfLocalTrack = state.cfLocalVideoTrack
                                 if (state.camOn && hasCameraPermission) {
                                     if (lkRoom != null && lkLocalPub?.track != null && !lkLocalPub.muted) {
                                         VideoTrackView(
@@ -1333,6 +1486,13 @@ fun MeetingRoomScreen(
                                                 source = Track.Source.CAMERA,
                                             ),
                                             room = lkRoom,
+                                            mirror = state.mirrorSelfView && state.useFrontCamera,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else if (cfLocalTrack != null && state.connectionMode == ServerConnectionMode.CLOUDFLARE) {
+                                        CfVideoSurface(
+                                            videoTrack = cfLocalTrack,
+                                            eglBaseContext = cfEglBaseContext,
                                             mirror = state.mirrorSelfView && state.useFrontCamera,
                                             modifier = Modifier.fillMaxSize(),
                                         )
@@ -1947,13 +2107,73 @@ private fun CompactRemoteVideoTile(
 }
 
 @Composable
+private fun CompactCfRemoteVideoTile(
+    slot: com.example.network.CfRemoteVideoSlot,
+    eglBaseContext: livekit.org.webrtc.EglBase.Context,
+    isPinned: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0F172A))
+            .border(
+                width = if (isPinned) 2.dp else 1.dp,
+                color = if (isPinned) ZiiPurple else MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick),
+    ) {
+        if ((slot.isScreenShare || slot.camOn) && slot.videoTrack != null) {
+            CfVideoSurface(
+                videoTrack = slot.videoTrack,
+                eglBaseContext = eglBaseContext,
+                fitContent = slot.isScreenShare,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = getInitials(slot.displayName),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(4.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = Color(0xBF0F172A),
+        ) {
+            Text(
+                text = slot.displayName,
+                fontSize = 10.sp,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun CompactLocalPreviewTile(
     state: ZiiYouUiState,
+    cfEglBaseContext: livekit.org.webrtc.EglBase.Context,
     modifier: Modifier = Modifier,
 ) {
     val lang = state.lang
     val lkRoom = state.liveKitRoom
     val lkLocalPub = state.localVideoPublication
+    val cfLocalTrack = state.cfLocalVideoTrack
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
@@ -1968,6 +2188,13 @@ private fun CompactLocalPreviewTile(
                     source = Track.Source.CAMERA,
                 ),
                 room = lkRoom,
+                mirror = state.mirrorSelfView && state.useFrontCamera,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (cfLocalTrack != null && state.connectionMode == ServerConnectionMode.CLOUDFLARE) {
+            CfVideoSurface(
+                videoTrack = cfLocalTrack,
+                eglBaseContext = cfEglBaseContext,
                 mirror = state.mirrorSelfView && state.useFrontCamera,
                 modifier = Modifier.fillMaxSize(),
             )

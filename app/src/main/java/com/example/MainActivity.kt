@@ -1,7 +1,9 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +40,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.model.LobbyModal
 import com.example.ui.components.BackgroundDialog
 import com.example.ui.components.LobbyModalHost
 import com.example.ui.components.MeetingSideSheet
@@ -44,15 +48,34 @@ import com.example.ui.components.ShareDialog
 import com.example.ui.screens.MeetingRoomScreen
 import com.example.ui.screens.PreJoinLobbyScreen
 import com.example.ui.theme.ZiiYouTheme
+import com.example.util.AppAlertNotifier
 import com.example.util.observeMicLevel
 import com.example.viewmodel.MeetingViewModel
 
 class MainActivity : ComponentActivity() {
+    private var intentModalTarget by mutableStateOf<String?>(null)
+    private var intentEventNonce by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        intentModalTarget = intent?.getStringExtra(AppAlertNotifier.EXTRA_OPEN_MODAL)
         setContent {
-            ZiiYouApp()
+            ZiiYouApp(
+                pendingModalExtra = intentModalTarget,
+                pendingModalNonce = intentEventNonce,
+                onConsumePendingModal = { intentModalTarget = null },
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val extra = intent.getStringExtra(AppAlertNotifier.EXTRA_OPEN_MODAL)
+        if (!extra.isNullOrBlank()) {
+            intentModalTarget = extra
+            intentEventNonce += 1
         }
     }
 }
@@ -60,6 +83,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ZiiYouApp(
     viewModel: MeetingViewModel = viewModel(),
+    pendingModalExtra: String? = null,
+    pendingModalNonce: Int = 0,
+    onConsumePendingModal: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -68,15 +94,11 @@ private fun ZiiYouApp(
         viewModel.tryAutoSignIn(context)
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.onAppResumed()
-            }
+    LaunchedEffect(pendingModalExtra, pendingModalNonce, state.joined) {
+        if (pendingModalExtra == AppAlertNotifier.MODAL_PROFILE && !state.joined) {
+            viewModel.openModal(LobbyModal.LOGIN)
+            onConsumePendingModal()
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     var hasCameraPermission by remember {
@@ -91,12 +113,46 @@ private fun ZiiYouApp(
                 PackageManager.PERMISSION_GRANTED,
         )
     }
+    var hasNotificationPermission by remember {
+        mutableStateOf(AppAlertNotifier.hasNotificationPermission(context))
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                hasMicPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                hasNotificationPermission = AppAlertNotifier.hasNotificationPermission(context)
+                viewModel.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
         hasCameraPermission = results[Manifest.permission.CAMERA] ?: hasCameraPermission
         hasMicPermission = results[Manifest.permission.RECORD_AUDIO] ?: hasMicPermission
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasNotificationPermission = AppAlertNotifier.hasNotificationPermission(context)
+        if (granted && hasNotificationPermission) {
+            viewModel.onNotificationPermissionGranted()
+        } else {
+            AppAlertNotifier.openAppNotificationSettings(context)
+        }
     }
 
     val requestMediaPermissions = {
@@ -106,6 +162,16 @@ private fun ZiiYouApp(
                 Manifest.permission.RECORD_AUDIO,
             ),
         )
+    }
+
+    val requestNotificationPermission = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AppAlertNotifier.hasRuntimePostNotificationsPermission(context)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            AppAlertNotifier.openAppNotificationSettings(context)
+        }
     }
 
     val micLevel by remember(state.micOn, hasMicPermission) {
@@ -128,14 +194,20 @@ private fun ZiiYouApp(
                     },
                     onClearAutoStoppedNotice = viewModel::clearAutoStoppedNotice,
                     onDismissUpdatePopup = viewModel::dismissUpdatePopup,
+                    onDismissAnnouncement = viewModel::dismissAnnouncement,
+                    onOpenAnnouncementLink = { viewModel.openAnnouncementLink(context) },
                 )
 
                 LobbyModalHost(
                     state = state,
                     hasCameraPermission = hasCameraPermission,
                     hasMicPermission = hasMicPermission,
+                    hasNotificationPermission = hasNotificationPermission,
                     micLevel = micLevel,
                     onRequestMediaPermissions = requestMediaPermissions,
+                    onRequestNotificationPermission = requestNotificationPermission,
+                    onOpenNotificationSettings = { AppAlertNotifier.openAppNotificationSettings(context) },
+                    onToggleNotificationsEnabled = viewModel::setNotificationsEnabled,
                     onDismiss = viewModel::closeModal,
                     onOpenModal = viewModel::openModal,
                     onNameChange = viewModel::updateDisplayName,
@@ -161,9 +233,14 @@ private fun ZiiYouApp(
                     onOpenRecording = { clip -> viewModel.openRecording(context, clip) },
                     onToggleRecordingWatermark = viewModel::toggleRecordingWatermark,
                     onRefreshLiveKitTurn = { viewModel.refreshLiveKitAndTurn(manual = true) },
+                    onRefreshDualSfu = viewModel::loadCloudflareSfuAdminConfig,
+                    onTestCloudflareSfu = viewModel::testCloudflareSfuAdminConfig,
+                    onSaveDualSfu = viewModel::saveCloudflareSfuAdminConfig,
                     onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
                     onOpenUpdateUrl = { viewModel.openUpdateDownload(context) },
                     onSaveCustomUpdateConfig = viewModel::saveCustomUpdateConfig,
+                    onOpenAnnouncementLink = { viewModel.openAnnouncementLink(context) },
+                    onSaveAnnouncementConfig = viewModel::saveAnnouncementConfig,
                     onSignInWithGoogle = viewModel::signInWithGoogle,
                     onSignInWithGoogleBrowser = viewModel::signInWithGoogleBrowser,
                     onSignOut = { viewModel.signOut(context) },
@@ -171,6 +248,7 @@ private fun ZiiYouApp(
             } else {
                 MeetingRoomScreen(
                     state = state,
+                    cfEglBaseContext = viewModel.cfEglBaseContext,
                     hasCameraPermission = hasCameraPermission,
                     hasMicPermission = hasMicPermission,
                     micLevel = micLevel,

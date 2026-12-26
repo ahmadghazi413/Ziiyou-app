@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,9 +28,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Login
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Cameraswitch
+import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDone
@@ -42,11 +45,14 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Videocam
@@ -66,6 +72,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -136,8 +144,12 @@ fun LobbyModalHost(
     state: ZiiYouUiState,
     hasCameraPermission: Boolean,
     hasMicPermission: Boolean,
+    hasNotificationPermission: Boolean,
     micLevel: Float,
     onRequestMediaPermissions: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onToggleNotificationsEnabled: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onOpenModal: (LobbyModal) -> Unit,
     onNameChange: (String) -> Unit,
@@ -160,9 +172,22 @@ fun LobbyModalHost(
     onOpenRecording: (RecordedClip) -> Unit,
     onToggleRecordingWatermark: (String) -> Unit,
     onRefreshLiveKitTurn: () -> Unit,
+    onRefreshDualSfu: () -> Unit,
+    onTestCloudflareSfu: (appId: String, appSecret: String?) -> Unit,
+    onSaveDualSfu: (
+        enabled: Boolean,
+        appId: String,
+        appSecret: String?,
+        clearSecret: Boolean,
+        routingMode: String,
+        maxLiveKit: Int,
+        autoSwitchThreshold: Int,
+    ) -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSaveCustomUpdateConfig: (url: String, version: String, fileSize: String) -> Unit,
+    onOpenAnnouncementLink: () -> Unit,
+    onSaveAnnouncementConfig: (enabled: Boolean, title: String, message: String, buttonUrl: String, buttonText: String) -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
@@ -281,11 +306,20 @@ fun LobbyModalHost(
                         )
                         LobbyModal.LOGIN -> AccountModalContent(
                             state = state,
+                            hasNotificationPermission = hasNotificationPermission,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
+                            onToggleNotificationsEnabled = onToggleNotificationsEnabled,
                             onNameChange = onNameChange,
                             onRefreshLiveKitTurn = onRefreshLiveKitTurn,
+                            onRefreshDualSfu = onRefreshDualSfu,
+                            onTestCloudflareSfu = onTestCloudflareSfu,
+                            onSaveDualSfu = onSaveDualSfu,
                             onCheckUpdate = onCheckUpdate,
                             onOpenUpdateUrl = onOpenUpdateUrl,
                             onSaveCustomUpdateConfig = onSaveCustomUpdateConfig,
+                            onOpenAnnouncementLink = onOpenAnnouncementLink,
+                            onSaveAnnouncementConfig = onSaveAnnouncementConfig,
                             onSignInWithGoogle = onSignInWithGoogle,
                             onSignInWithGoogleBrowser = onSignInWithGoogleBrowser,
                             onSignOut = onSignOut,
@@ -1173,11 +1207,28 @@ private fun ScheduleMeetingContent(
 @Composable
 private fun AccountModalContent(
     state: ZiiYouUiState,
+    hasNotificationPermission: Boolean,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onToggleNotificationsEnabled: (Boolean) -> Unit,
     onNameChange: (String) -> Unit,
     onRefreshLiveKitTurn: () -> Unit,
+    onRefreshDualSfu: () -> Unit,
+    onTestCloudflareSfu: (appId: String, appSecret: String?) -> Unit,
+    onSaveDualSfu: (
+        enabled: Boolean,
+        appId: String,
+        appSecret: String?,
+        clearSecret: Boolean,
+        routingMode: String,
+        maxLiveKit: Int,
+        autoSwitchThreshold: Int,
+    ) -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdateUrl: () -> Unit,
     onSaveCustomUpdateConfig: (url: String, version: String, fileSize: String) -> Unit,
+    onOpenAnnouncementLink: () -> Unit,
+    onSaveAnnouncementConfig: (enabled: Boolean, title: String, message: String, buttonUrl: String, buttonText: String) -> Unit,
     onSignInWithGoogle: (Context) -> Unit,
     onSignInWithGoogleBrowser: (Context) -> Unit,
     onSignOut: () -> Unit,
@@ -1693,9 +1744,176 @@ private fun AccountModalContent(
                 }
             }
         }
+
+        DualSfuAdminCard(
+            lang = lang,
+            config = state.cfAdminConfig,
+            onRefresh = onRefreshDualSfu,
+            onTestCloudflare = onTestCloudflareSfu,
+            onSave = onSaveDualSfu,
+        )
     }
 
-    // In-App Software Update Card
+    // Notification Permission & Alerts Settings Card
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.testTag("notification_settings_card"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (hasNotificationPermission && state.notificationsEnabled) {
+                        Icons.Outlined.NotificationsActive
+                    } else {
+                        Icons.Outlined.NotificationsOff
+                    },
+                    contentDescription = null,
+                    tint = if (hasNotificationPermission && state.notificationsEnabled) ZiiEmerald else ZiiAmber,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr(lang, "Izin & Notifikasi Aplikasi", "App Notifications & Permission"),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = tr(
+                            lang,
+                            "Terima pemberitahuan otomatis saat ada update APK atau pengumuman resmi.",
+                            "Receive automatic alerts for APK updates or official announcements.",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val badgeBg = when {
+                    !hasNotificationPermission -> ZiiAmber.copy(alpha = 0.16f)
+                    state.notificationsEnabled -> ZiiEmerald.copy(alpha = 0.16f)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                }
+                val badgeFg = when {
+                    !hasNotificationPermission -> ZiiAmber
+                    state.notificationsEnabled -> ZiiEmerald
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val badgeLabel = when {
+                    !hasNotificationPermission -> tr(lang, "Perlu Izin", "Denied")
+                    state.notificationsEnabled -> tr(lang, "Aktif", "Active")
+                    else -> tr(lang, "Mati", "Off")
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(badgeBg)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeFg,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            if (!hasNotificationPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onRequestNotificationPermission,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZiiTealDark),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("grant_notification_permission_button"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Izinkan Notifikasi", "Allow Notifications"))
+                    }
+                    OutlinedButton(
+                        onClick = onOpenNotificationSettings,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("open_notification_settings_button"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Outlined.Settings, contentDescription = tr(lang, "Pengaturan HP", "System Settings"), modifier = Modifier.size(16.dp))
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onOpenNotificationSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_notification_settings_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(tr(lang, "Pengaturan Notifikasi Sistem", "System Notification Settings"))
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { onToggleNotificationsEnabled(!state.notificationsEnabled) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = tr(lang, "Notifikasi Update & Pengumuman", "Update & Announcement Alerts"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = tr(
+                                lang,
+                                "Cek berkala di latar belakang setiap 2 jam & saat aplikasi dibuka.",
+                                "Checks periodically every 2 hours in the background & on app launch.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = state.notificationsEnabled,
+                        onCheckedChange = onToggleNotificationsEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = ZiiEmerald,
+                        ),
+                        modifier = Modifier.testTag("toggle_update_announcement_notifications_switch"),
+                    )
+                }
+            }
+        }
+    }
+
+    // In-App Software Update & Announcement Card
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1714,7 +1932,7 @@ private fun AccountModalContent(
                 Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(18.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = tr(lang, "Pembaruan Aplikasi", "Software Update"),
+                        text = tr(lang, "Pembaruan & Pengumuman", "Software Update & Announcements"),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
@@ -1799,6 +2017,65 @@ private fun AccountModalContent(
                     }
                 }
             }
+
+            // Active official announcement preview inside Update & Announcements card
+            val activeAnnouncement = state.announcement?.takeIf { it.isVisibleOnZiiYou }
+            if (activeAnnouncement != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (state.darkTheme) Color(0xFF2E1065).copy(alpha = 0.45f) else ZiiPurpleSoft,
+                    border = BorderStroke(1.dp, ZiiPurple.copy(alpha = 0.35f)),
+                    modifier = Modifier.testTag("profile_active_announcement_box"),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Outlined.Campaign, contentDescription = null, tint = ZiiPurple, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = activeAnnouncement.title.ifBlank {
+                                    tr(lang, "Pengumuman Resmi", "Official Announcement")
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        if (activeAnnouncement.message.isNotBlank()) {
+                            Text(
+                                text = activeAnnouncement.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (activeAnnouncement.buttonUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = onOpenAnnouncementLink,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("profile_announcement_link_button"),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    activeAnnouncement.buttonText.ifBlank {
+                                        tr(lang, "Buka Tautan Pengumuman", "Open Announcement Link")
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (state.isAdmin) {
                 var urlInput by remember(state.updateInfo?.downloadUrl) {
                     mutableStateOf(state.updateInfo?.downloadUrl.orEmpty())
@@ -1844,7 +2121,7 @@ private fun AccountModalContent(
                         value = versionInput,
                         onValueChange = { versionInput = it },
                         label = { Text(tr(lang, "Versi Terbaru", "Latest Version")) },
-                        placeholder = { Text("1.0.8") },
+                        placeholder = { Text("1.0.9") },
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp),
                         colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
@@ -1887,6 +2164,142 @@ private fun AccountModalContent(
                         Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(tr(lang, "Simpan Link Update", "Save Update Link"))
+                    }
+                }
+
+                // Admin: Announcement Publisher
+                var annEnabled by remember(state.announcement?.enabled, state.announcement?.updatedAtMs) {
+                    mutableStateOf(state.announcement?.enabled ?: false)
+                }
+                var annTitle by remember(state.announcement?.title, state.announcement?.updatedAtMs) {
+                    mutableStateOf(state.announcement?.title.orEmpty())
+                }
+                var annMessage by remember(state.announcement?.message, state.announcement?.updatedAtMs) {
+                    mutableStateOf(state.announcement?.message.orEmpty())
+                }
+                var annButtonText by remember(state.announcement?.buttonText, state.announcement?.updatedAtMs) {
+                    mutableStateOf(state.announcement?.buttonText.orEmpty())
+                }
+                var annButtonUrl by remember(state.announcement?.buttonUrl, state.announcement?.updatedAtMs) {
+                    mutableStateOf(state.announcement?.buttonUrl.orEmpty())
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { annEnabled = !annEnabled },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = tr(lang, "Admin: Pengumuman Resmi", "Admin: Official Announcement"),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ZiiPurple,
+                        )
+                        Text(
+                            text = tr(
+                                lang,
+                                "Tampilkan popup di Home & kirim notifikasi pengumuman ke pengguna.",
+                                "Show Home popup & send announcement notification to users.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = annEnabled,
+                        onCheckedChange = { annEnabled = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = ZiiPurple,
+                        ),
+                        modifier = Modifier.testTag("admin_announcement_enabled_switch"),
+                    )
+                }
+                OutlinedTextField(
+                    value = annTitle,
+                    onValueChange = { annTitle = it.take(120) },
+                    label = { Text(tr(lang, "Judul Pengumuman", "Announcement Title")) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_announcement_title_input"),
+                )
+                OutlinedTextField(
+                    value = annMessage,
+                    onValueChange = { annMessage = it.take(2000) },
+                    label = { Text(tr(lang, "Isi Pengumuman", "Announcement Message")) },
+                    minLines = 2,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_announcement_message_input"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = annButtonText,
+                        onValueChange = { annButtonText = it.take(60) },
+                        label = { Text(tr(lang, "Teks Tombol (opsional)", "Button Text (optional)")) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_announcement_btn_text_input"),
+                    )
+                    OutlinedTextField(
+                        value = annButtonUrl,
+                        onValueChange = { annButtonUrl = it.take(500) },
+                        label = { Text(tr(lang, "Link Tombol (opsional)", "Button Link (optional)")) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ZiiPurple),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_announcement_btn_url_input"),
+                    )
+                }
+                Button(
+                    onClick = {
+                        onSaveAnnouncementConfig(
+                            annEnabled,
+                            annTitle,
+                            annMessage,
+                            annButtonUrl,
+                            annButtonText,
+                        )
+                    },
+                    enabled = !state.isSavingAnnouncement,
+                    colors = ButtonDefaults.buttonColors(containerColor = ZiiTealDark),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("admin_save_announcement_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (state.isSavingAnnouncement) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr(lang, "Menyimpan...", "Saving..."))
+                    } else {
+                        Icon(Icons.Outlined.Campaign, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Simpan Pengumuman", "Save Announcement"))
                     }
                 }
             }

@@ -219,9 +219,77 @@ enum class ServerConnectionMode {
     OFFLINE,
     CONNECTING,
     LIVEKIT,
+    CLOUDFLARE,
     WEBSOCKET,
     ERROR,
 }
+
+enum class SfuProvider(val wire: String) {
+    LIVEKIT("livekit"),
+    CLOUDFLARE("cloudflare"),
+    P2P("p2p");
+
+    companion object {
+        fun fromWire(raw: String?): SfuProvider = when (raw?.trim()?.lowercase()) {
+            "cloudflare" -> CLOUDFLARE
+            "livekit" -> LIVEKIT
+            "p2p", "mesh" -> P2P
+            else -> LIVEKIT
+        }
+    }
+}
+
+enum class DualSfuRoutingMode(val wire: String) {
+    AUTO("auto"),
+    LIVEKIT("livekit"),
+    CLOUDFLARE("cloudflare");
+
+    companion object {
+        fun fromWire(raw: String?): DualSfuRoutingMode = when (raw?.trim()?.lowercase()) {
+            "livekit" -> LIVEKIT
+            "cloudflare" -> CLOUDFLARE
+            else -> AUTO
+        }
+    }
+}
+
+data class DualSfuCapacityStatus(
+    val routingMode: String = "auto",
+    val maxLiveKitParticipants: Int = 100,
+    val autoSwitchThreshold: Int = 90,
+    val livekitActiveParticipants: Int = 0,
+    val livekitRemaining: Int = 100,
+    val cloudflareActiveParticipants: Int = 0,
+    val p2pActiveParticipants: Int = 0,
+    val livekitRoomsCount: Int = 0,
+    val cloudflareRoomsCount: Int = 0,
+    val p2pRoomsCount: Int = 0,
+    val nextRoomProvider: String = "livekit",
+)
+
+data class CloudflareSfuAdminConfig(
+    val enabled: Boolean = false,
+    val appId: String = "",
+    val hasSecret: Boolean = false,
+    val routingMode: String = "auto",
+    val maxLiveKitParticipants: Int = 100,
+    val autoSwitchThreshold: Int = 90,
+    val capacity: DualSfuCapacityStatus = DualSfuCapacityStatus(),
+    val source: String = "",
+    val isLoading: Boolean = false,
+    val isSaving: Boolean = false,
+    val isTesting: Boolean = false,
+    val statusMessage: String? = null,
+    val statusIsError: Boolean = false,
+)
+
+data class CloudflareTrackMeta(
+    val peerId: String,
+    val sessionId: String,
+    val trackName: String,
+    val kind: String,
+    val source: String,
+)
 
 data class AppUpdateInfo(
     val currentVersion: String = "1.0.0",
@@ -234,6 +302,27 @@ data class AppUpdateInfo(
     val checkedAt: Long = 0L,
     val error: String? = null,
 )
+
+data class SiteAnnouncementInfo(
+    val enabled: Boolean = false,
+    val title: String = "",
+    val message: String = "",
+    val buttonUrl: String = "",
+    val buttonText: String = "",
+    val targetSite: String = "ziiyou",
+    val displayMode: String = "popup",
+    val showTransitionLogo: Boolean = false,
+    val transitionBadgeText: String = "",
+    val updatedAtMs: Long = 0L,
+) {
+    val isVisibleOnZiiYou: Boolean
+        get() = enabled &&
+            (targetSite == "both" || targetSite == "ziiyou") &&
+            (title.isNotBlank() || message.isNotBlank())
+
+    val notificationKey: String
+        get() = "$updatedAtMs|${title.trim()}|${message.trim().take(60)}"
+}
 
 data class TurnServerConfig(
     val urls: List<String> = emptyList(),
@@ -255,6 +344,12 @@ data class LiveKitTurnSyncState(
     val serverHasIssue: Boolean = false,
     val isRefreshing: Boolean = false,
     val lastSyncedAt: Long = 0L,
+    val activeProvider: String = "",
+    val routingMode: String = "auto",
+    val cloudflareEnabled: Boolean = false,
+    val cloudflareConfigured: Boolean = false,
+    val cloudflareAppId: String = "",
+    val capacity: DualSfuCapacityStatus? = null,
 )
 
 data class LocalAccount(

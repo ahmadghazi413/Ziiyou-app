@@ -24,6 +24,9 @@ data class PersistedAppPrefs(
     val serverUrl: String = DEFAULT_SERVER_URL,
     val mirrorSelfView: Boolean = true,
     val bgMirror: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val lastNotifiedUpdateVersion: String = "",
+    val lastNotifiedAnnouncementKey: String = "",
     val savedMeetings: List<MeetingRecord> = emptyList(),
     val savedNotes: List<MeetingNote> = emptyList(),
     val recordings: List<RecordedClip> = emptyList(),
@@ -40,6 +43,9 @@ class LocalStorage(private val context: Context) {
         val SERVER_URL = stringPreferencesKey("server_url")
         val MIRROR_SELF = booleanPreferencesKey("mirror_self_view")
         val BG_MIRROR = booleanPreferencesKey("bg_mirror")
+        val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
+        val LAST_NOTIFIED_UPDATE_VERSION = stringPreferencesKey("last_notified_update_version")
+        val LAST_NOTIFIED_ANNOUNCEMENT_KEY = stringPreferencesKey("last_notified_announcement_key")
         val MEETINGS_JSON = stringPreferencesKey("meetings_json")
         val NOTES_JSON = stringPreferencesKey("notes_json")
         val RECORDINGS_JSON = stringPreferencesKey("recordings_json")
@@ -54,6 +60,9 @@ class LocalStorage(private val context: Context) {
             serverUrl = DEFAULT_SERVER_URL,
             mirrorSelfView = prefs[Keys.MIRROR_SELF] ?: true,
             bgMirror = prefs[Keys.BG_MIRROR] ?: false,
+            notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
+            lastNotifiedUpdateVersion = prefs[Keys.LAST_NOTIFIED_UPDATE_VERSION] ?: "",
+            lastNotifiedAnnouncementKey = prefs[Keys.LAST_NOTIFIED_ANNOUNCEMENT_KEY] ?: "",
             savedMeetings = decodeMeetings(prefs[Keys.MEETINGS_JSON]),
             savedNotes = decodeNotes(prefs[Keys.NOTES_JSON]),
             recordings = decodeRecordings(prefs[Keys.RECORDINGS_JSON]).filter { it.expiresAt > now },
@@ -82,6 +91,18 @@ class LocalStorage(private val context: Context) {
 
     suspend fun setBgMirror(mirror: Boolean) {
         context.ziiYouDataStore.edit { it[Keys.BG_MIRROR] = mirror }
+    }
+
+    suspend fun setNotificationsEnabled(enabled: Boolean) {
+        context.ziiYouDataStore.edit { it[Keys.NOTIFICATIONS_ENABLED] = enabled }
+    }
+
+    suspend fun setLastNotifiedUpdateVersion(version: String) {
+        context.ziiYouDataStore.edit { it[Keys.LAST_NOTIFIED_UPDATE_VERSION] = version.take(60) }
+    }
+
+    suspend fun setLastNotifiedAnnouncementKey(key: String) {
+        context.ziiYouDataStore.edit { it[Keys.LAST_NOTIFIED_ANNOUNCEMENT_KEY] = key.take(200) }
     }
 
     suspend fun saveMeetings(meetings: List<MeetingRecord>) {

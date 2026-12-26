@@ -1,0 +1,117 @@
+Terapkan sistem Dual SFU (LiveKit + Cloudflare Realtime SFU) secara penuh pada proyek ini—mencakup backend server, panel Admin, signaling WebSocket, dan aplikasi Android native—dengan keamanan ketat dan kompatibilitas penuh dengan web Zii You! (https://ziiyou.web.id).
+
+============================================================
+A. KONSEP & ATURAN ROUTING DUAL SFU
+============================================================
+- Provider yang didukung: "livekit" (utama), "cloudflare" (cadangan/overflow), "p2p" (fallback).
+- Mode routing (`routingMode`):
+  - "auto": Rapat baru masuk ke LiveKit selama total peserta aktif di semua ruangan LiveKit < `autoSwitchThreshold` (default 90 dari `maxLiveKitParticipants` default 100). Begitu mencapai ambang, rapat baru otomatis diarahkan ke Cloudflare Realtime SFU.
+  - "livekit": Paksa semua rapat baru ke LiveKit (fallback ke Cloudflare/P2P jika LiveKit nonaktif).
+  - "cloudflare": Paksa semua rapat baru ke Cloudflare Realtime SFU (fallback ke LiveKit/P2P jika Cloudflare nonaktif).
+- Kunci provider per ruangan (`room.assignedSfuProvider`):
+  - Ditetapkan sekali saat peserta pertama masuk (`room.participants.size === 0`).
+  - Rapat yang sedang berjalan TIDAK BOLEH diputus atau dipecah antar dua server SFU.
+  - Peserta baru yang masuk ke ruangan aktif wajib mengikuti `room.assignedSfuProvider`.
+  - Saat ruangan kosong (`room.participants.size === 0`), reset `room.assignedSfuProvider = null`.
+
+============================================================
+B. SISI SERVER BACKEND & KEAMANAN
+============================================================
+1. Variabel & penyimpanan kredensial (WAJIB server-side saja):
+   - Env vars: `CLOUDFLARE_SFU_APP_ID`, `CLOUDFLARE_SFU_APP_SECRET`.
+   - File konfigurasi lokal dari panel Admin (mis. `sfu-dual-config.json`) ditulis dengan izin file terbatas (`mode: 0o600`).
+   - JANGAN pernah mengirim `appSecret` ke response GET, bundle frontend, atau aplikasi Android.
+   - Hardcode base URL Cloudflare: `https://rtc.live.cloudflare.com/v1/apps` (pakai `encodeURIComponent` pada `appId` dan `sessionId`).
+   - Validasi regex: `appId` `/^[a-zA-Z0-9_-]{8,128}$/`, `sessionId` `/^[a-zA-Z0-9_-]{6,160}$/`.
+
+2. Perhitungan kapasitas real-time (`DualSfuCapacityStatus`):
+   {
+     routingMode,
+     maxLiveKitParticipants,
+     autoSwitchThreshold,
+     livekitActiveParticipants,
+     livekitRemaining,
+     cloudflareActiveParticipants,
+     p2pActiveParticipants,
+     livekitRoomsCount,
+     cloudflareRoomsCount,
+     p2pRoomsCount,
+     nextRoomProvider
+   }
+   - Sertakan `capacity` dan `provider`, `routingMode`, `cloudflareEnabled`, `cloudflareConfigured`, `cloudflareAppId` pada `GET /api/livekit/status`.
+   - Sertakan `sfuProvider` per ruangan dan `capacity` di top-level pada `GET /api/admin/active-rooms`.
+
+3. Endpoint Admin (WAJIB verifikasi Admin Bearer token, balas 401/403 jika tidak valid):
+   - `GET /api/admin/cloudflare-sfu-config` → kembalikan konfigurasi (tanpa `appSecret`, cukup `hasSecret: boolean`) + `capacity`.
+   - `POST /api/admin/cloudflare-sfu-config` → simpan `enabled`, `appId`, `appSecret` (biarkan lama jika kosong, hapus jika `clearSecret: true`), `routingMode`, `maxLiveKitParticipants`, `autoSwitchThreshold`, atau `resetToEnv: true`. Broadcast `rtc:sfu-status` memakai `getPublicSfuStatus(room)`.
+   - `POST /api/admin/cloudflare-sfu-test` → uji koneksi ke Cloudflare dengan memanggil:
+     `POST https://rtc.live.cloudflare.com/v1/apps/{appId}/sessions/new`
+     PENTING: HANYA kirim header `Authorization: Bearer <appSecret>`. JANGAN kirim `Content-Type: application/json` dan JANGAN kirim body `{}` karena Cloudflare akan menolak dengan error validasi JSON `sessionDescription`.
+
+4. Guard token LiveKit:
+   - Pada `POST /api/livekit/token`, jika `room.assignedSfuProvider === "cloudflare"`, wajib tolak dengan HTTP `409` agar ruangan tidak terpecah antar SFU.
+
+5. Endpoint Proxy Cloudflare Realtime SFU (semua wajib validasi peserta ada di `room.participants`, `room.assignedSfuProvider === "cloudflare"`, dan `room.cfSessions.get(sessionId) === peerId`):
+   - `POST /api/cloudflare-sfu/sessions/new`
+     - Terima `{ roomId, peerId, sessionDescription? }`.
+     - Jika `sessionDescription` tidak dikirim, panggil Cloudflare `/sessions/new` TANPA body dan TANPA header `Content-Type` (agar tidak kena error validasi `sessionDescription`).
+     - Simpan mapping `room.cfSessions.set(sessionId, peerId)` lalu kembalikan respons Cloudflare (`{ ok: true, sessionId, ... }`).
+   - `POST /api/cloudflare-sfu/sessions/:sessionId/tracks/new`
+     - Sanitasi array `tracks` (maks 32). Untuk `location: "remote"`, WAJIB cek `room.cfSessions.has(remoteSessionId)` agar peserta hanya bisa menarik track dari ruangan yang sama.
+     - Hanya sertakan `sessionDescription` jika ada (`offer`/`answer`, maks 200KB).
+   - `PUT /api/cloudflare-sfu/sessions/:sessionId/renegotiate`
+     - Validasi `sessionDescription` (`type: "answer" | "offer"`, `sdp` string maks 200KB).
+   - `PUT /api/cloudflare-sfu/sessions/:sessionId/tracks/close`
+     - Validasi daftar `{ mid }` dan teruskan `force: Boolean(body.force)`.
+   - Catatan helper fetch Cloudflare: sertakan header `Content-Type: application/json` dan `body: JSON.stringify(payload)` HANYA jika `payload !== undefined`.
+
+6. Signaling WebSocket:
+   - Pada `room:state`: sertakan `sfuStatus: getPublicSfuStatus(room)` dan `cfTracks` (seluruh `CloudflareTrackMeta` aktif di ruangan).
+   - Handler `cf:tracks-updated`: hanya aktif jika `room.assignedSfuProvider === "cloudflare"`. Validasi maks 16 track, `sessionId` milik `sender.id` di `room.cfSessions`, `kind: "audio"|"video"`, `source: "mic"|"cam"|"screen"|"screen-audio"`. Simpan ke `room.cfTracks` dan broadcast ke peserta lain di ruangan.
+   - Cleanup saat peserta keluar (`cleanupPeer`):
+     - SELALU hapus semua entri `room.cfSessions` milik `currentPeerId` meskipun peserta belum pernah menyalakan kamera/mikrofon.
+     - Jika `room.cfTracks.has(currentPeerId)`, hapus lalu broadcast `{ type: "cf:tracks-removed", peerId: currentPeerId }`.
+     - Jika `room.participants.size === 0`, reset `room.assignedSfuProvider = null`.
+
+============================================================
+C. PANEL PENGATURAN ADMIN
+============================================================
+Tambahkan kartu "Dual SFU & Kapasitas Peserta (LiveKit + Cloudflare)" berisi:
+- Meter kapasitas real-time (`used / maxLiveKitParticipants · Sisa X`) dengan garis penanda `autoSwitchThreshold`, serta rincian jumlah peserta & rapat di LiveKit, Cloudflare, dan provider rapat baru berikutnya.
+- Pilihan mode routing 3 tombol: Otomatis | Paksa LiveKit | Paksa Cloudflare.
+- Input angka: Batas Maks. LiveKit (default 100) & Ambang Pindah Otomatis (default 90).
+- Checkbox "Aktifkan Cloudflare Realtime SFU", input `Cloudflare App ID`, input `Cloudflare App Secret` (masked + toggle lihat/sembunyikan + label "sudah tersimpan").
+- Tombol "Segarkan", "Uji Cloudflare" (nonaktif bila App ID kosong atau belum ada Secret tersimpan/baru), dan "Simpan Dual SFU".
+- Tampilkan pesan hasil uji/simpan dengan jelas dalam bahasa Indonesia.
+
+============================================================
+D. APLIKASI ANDROID NATIVE
+============================================================
+1. Ikuti routing dari WebSocket `room:state`:
+   - `msg.sfuStatus.provider === "livekit"` dan `enabled == true` → pakai LiveKit SDK.
+   - `msg.sfuStatus.provider === "cloudflare"` → jangan panggil `/api/livekit/token`, hentikan LiveKit/P2P jika aktif, jalankan `CloudflareSfuClient` berbasis 1 WebRTC `PeerConnection` (`BUNDLE_POLICY_MAXBUNDLE`) dengan ICE/TURN dari `msg.turnConfig` + STUN Google/Cloudflare.
+   - `msg.sfuStatus.provider === "p2p"` → pakai P2P Mesh.
+   - Di event `rtc:sfu-status`: jangan pindahkan ruangan aktif yang sudah terkunci di `"cloudflare"`, dan jangan paksa pindah ke `"cloudflare"` di tengah rapat.
+
+2. Model & sinkronisasi track Cloudflare (`CloudflareTrackMeta`):
+   `{ peerId, sessionId, trackName, kind: "audio"|"video", source: "mic"|"cam"|"screen"|"screen-audio" }`
+   - Inisialisasi dari `msg.cfTracks` saat `room:state`.
+   - Dengarkan `cf:tracks-updated`, `cf:tracks-removed`, dan `participant:left` untuk memperbarui subscribe remote.
+
+3. Alur API proxy di Android (tanpa App Secret Cloudflare di APK):
+   - `POST /api/cloudflare-sfu/sessions/new` dengan body `{ roomId, peerId }` (tanpa `sessionDescription` kosong).
+   - Publish track lokal (`mic`, `cam`, `screen`, `screen-audio`):
+     - Source yang sudah punya transceiver: pakai `replaceTrack`/`setTrack` tanpa renegotiate ulang, lalu kirim `cf:tracks-updated`.
+     - Source baru: `addTransceiver(SEND_ONLY)`, `createOffer()`, `setLocalDescription()`, baca `transceiver.getMid()`, kirim ke `POST /sessions/{sessionId}/tracks/new` dengan `sessionDescription` + `[{ location: "local", mid, trackName }]`, lalu `setRemoteDescription()` dan broadcast `cf:tracks-updated`.
+   - Subscribe track remote (abaikan `peerId == selfPeerId`):
+     - Panggil `POST /sessions/{sessionId}/tracks/new` TANPA `sessionDescription` dengan `[{ location: "remote", sessionId: remoteSessionId, trackName }]`.
+     - Petakan `mid -> (peerId, source)` dari `response.tracks` (fallback urutan request bila field tidak diulang) sebelum `setRemoteDescription()`.
+     - Jika `requiresImmediateRenegotiation == true` dan ada `sessionDescription`: `setRemoteDescription(offer)` → `createAnswer()` → `setLocalDescription(answer)` → `PUT /sessions/{sessionId}/renegotiate`.
+   - Tutup track remote yang hilang: `PUT /sessions/{sessionId}/tracks/close` dengan `{ tracks: [{ mid }], force: true }`.
+
+4. Ketahanan wajib di Android:
+   - Antrikan semua operasi signaling `CloudflareSfuClient` dalam 1 Mutex / Coroutine serial queue agar negosiasi tidak pernah tabrakan.
+   - Rollback SDP (`ROLLBACK`) bila `tracks/new` atau `renegotiate` gagal supaya `PeerConnection` tidak macet di `HAVE_LOCAL_OFFER` / `HAVE_REMOTE_OFFER`, dan hapus slot/mid yang gagal.
+   - Pisahkan stream kamera/mic (`cam`, `mic`) dan share screen (`screen`, `screen-audio`) per `peerId` agar UI tile, mute, dan audio output berjalan sama seperti LiveKit.
+   - Saat WebSocket reconnect setelah jaringan putus (`room:state` ulang), tutup sesi Cloudflare lama dan buat sesi baru lewat `/sessions/new` agar tidak terkena HTTP 403.
+   - Saat keluar rapat, tutup `PeerConnection`, bersihkan map track, dan hentikan semua track lokal.
